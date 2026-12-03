@@ -26,7 +26,7 @@ func TestWindowsV1ProxyService(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	proxyServer, proxyListener, err := setupProxyGRPCServer(ctx, t.TempDir(), addresses[types.ProxyGRPCService], addresses[types.DiskGrpcService], addresses[types.SpdkGrpcService], nil)
+	proxyServer, proxyListener, err := setupProxyGRPCServer(ctx, t.TempDir(), addresses[types.ProxyGRPCService], toClientAddress(addresses[types.SpdkGrpcService]), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

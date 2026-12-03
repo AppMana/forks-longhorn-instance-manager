@@ -19,6 +19,7 @@ import (
 	spdktypes "github.com/longhorn/longhorn-spdk-engine/pkg/types"
 
 	rpc "github.com/longhorn/types/pkg/generated/imrpc"
+	spdkrpc "github.com/longhorn/types/pkg/generated/spdkrpc"
 
 	"github.com/longhorn/longhorn-instance-manager/pkg/types"
 )
@@ -73,7 +74,7 @@ func (ops V1DataEngineProxyOps) ReplicaAdd(ctx context.Context, req *rpc.EngineR
 }
 
 func (ops V2DataEngineProxyOps) ReplicaAdd(ctx context.Context, req *rpc.EngineReplicaAddRequest) (resp *emptypb.Empty, err error) {
-	c, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address)
+	c, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address, ops.spdkTLSConfig)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from engine address %v: %v", req.ProxyEngineRequest.Address, err)
 	}
@@ -90,13 +91,23 @@ func (ops V2DataEngineProxyOps) ReplicaAdd(ctx context.Context, req *rpc.EngineR
 				"currentSize":        req.CurrentSize,
 				"fastSync":           req.FastSync,
 				"localSync":          req.LocalSync,
+				"linkedCloneSource":  req.LinkedCloneSource,
 			}).WithError(closeErr).Warn("Failed to close SPDK client")
 		}
 	}()
 
 	replicaAddress := strings.TrimPrefix(req.ReplicaAddress, "tcp://")
 
-	err = c.EngineFrontendReplicaAdd(req.ProxyEngineRequest.EngineFrontendName, req.ReplicaName, replicaAddress, req.FastSync)
+	var spdkLinkedCloneSource *spdkrpc.LinkedCloneSource
+	if req.LinkedCloneSource != nil {
+		spdkLinkedCloneSource = &spdkrpc.LinkedCloneSource{
+			ReplicaName:   req.LinkedCloneSource.ReplicaName,
+			EngineName:    req.LinkedCloneSource.EngineName,
+			EngineAddress: req.LinkedCloneSource.EngineAddress,
+		}
+	}
+
+	err = c.EngineFrontendReplicaAdd(req.ProxyEngineRequest.EngineFrontendName, req.ReplicaName, replicaAddress, req.FastSync, spdkLinkedCloneSource)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to add replica %v: %v", replicaAddress, err)
 	}
@@ -171,7 +182,7 @@ func replicaModeToGRPCReplicaMode(mode spdktypes.Mode) enginerpc.ReplicaMode {
 }
 
 func (ops V2DataEngineProxyOps) ReplicaList(ctx context.Context, req *rpc.ProxyEngineRequest) (resp *rpc.EngineReplicaListProxyResponse, err error) {
-	c, err := getSPDKClientFromAddress(req.Address)
+	c, err := getSPDKClientFromAddress(req.Address, ops.spdkTLSConfig)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from engine address %v: %v", req.Address, err)
 	}
@@ -264,7 +275,7 @@ func (ops V2DataEngineProxyOps) ReplicaRebuildingStatus(ctx context.Context, req
 		"dataEngine": req.DataEngine,
 	})
 
-	engineCli, err := getSPDKClientFromAddress(req.Address)
+	engineCli, err := getSPDKClientFromAddress(req.Address, ops.spdkTLSConfig)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from engine address %v: %v", req.Address, err)
 	}
@@ -295,7 +306,7 @@ func (ops V2DataEngineProxyOps) ReplicaRebuildingStatus(ctx context.Context, req
 		tcpReplicaAddress := types.AddTcpPrefixForAddress(replicaAddress)
 
 		statusResp, err := func() (*enginerpc.ReplicaRebuildStatusResponse, error) {
-			replicaCli, err := getSPDKClientFromAddress(replicaAddress)
+			replicaCli, err := getSPDKClientFromAddress(replicaAddress, ops.spdkTLSConfig)
 			if err != nil {
 				return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from replica address %v: %v", replicaAddress, err)
 			}
@@ -356,7 +367,7 @@ func (ops V2DataEngineProxyOps) ReplicaRebuildingQosSet(ctx context.Context, req
 		"qosLimitMbps": req.QosLimitMbps,
 	})
 
-	engineCli, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address)
+	engineCli, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address, ops.spdkTLSConfig)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from engine address %v: %v", req.ProxyEngineRequest.Address, err)
 	}
@@ -382,7 +393,7 @@ func (ops V2DataEngineProxyOps) ReplicaRebuildingQosSet(ctx context.Context, req
 			continue
 		}
 
-		replicaCli, err := getSPDKClientFromAddress(replicaAddress)
+		replicaCli, err := getSPDKClientFromAddress(replicaAddress, ops.spdkTLSConfig)
 		if err != nil {
 			log.WithError(err).WithField("replicaAddress", replicaAddress).
 				Warn("Failed to get SPDK client from replica address")
@@ -522,7 +533,7 @@ func (ops V1DataEngineProxyOps) cancelSnapshotHashesForReplica(ctx context.Conte
 }
 
 func (ops V2DataEngineProxyOps) ReplicaRemove(ctx context.Context, req *rpc.EngineReplicaRemoveRequest) (*emptypb.Empty, error) {
-	c, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address)
+	c, err := getSPDKClientFromAddress(req.ProxyEngineRequest.Address, ops.spdkTLSConfig)
 	if err != nil {
 		return nil, grpcstatus.Errorf(grpccodes.Internal, "failed to get SPDK client from engine address %v: %v", req.ProxyEngineRequest.Address, err)
 	}

@@ -70,6 +70,12 @@ type EngineFrontend struct {
 	lastExpansionFailedAt string
 	lastExpansionError    string
 
+	// transientDeviceStateSince is when validation first tolerated a transient
+	// NVMe device state, and zero once validation has read the device again.
+	transientDeviceStateSince time.Time
+	// lastTransientDeviceStateAt is when validation last tolerated one.
+	lastTransientDeviceStateAt time.Time
+
 	// UpdateCh should not be protected by the engine lock
 	UpdateCh chan interface{}
 
@@ -103,6 +109,8 @@ type EngineFrontend struct {
 	metadataDir string
 
 	log *safelog.SafeLogger
+
+	newServiceClient ServiceClientFactory
 }
 
 type NvmeTcpFrontend struct {
@@ -111,6 +119,10 @@ type NvmeTcpFrontend struct {
 
 	Nqn   string
 	Nguid string
+
+	// NrIoQueues limits the number of I/O queues the kernel initiator
+	// creates on connect (0 means unspecified, kernel default).
+	NrIoQueues int32
 }
 
 type NvmeTCPANAState string
@@ -135,7 +147,53 @@ const (
 	// to the recovery path — normal creation and switchover paths use the
 	// full retry loop in the initiator package.
 	recoveryTargetReachabilityTimeout = 5 * time.Second
+
+	// maxTransientDeviceStateDuration is how long validation keeps reporting a
+	// frontend as running while the kernel is between NVMe device states. A
+	// reconnect to a target that is still there resolves in seconds; past this
+	// point the target is most likely gone for good, and only the error state
+	// gets the controller to rebuild the frontend against the current target.
+	maxTransientDeviceStateDuration = 3 * time.Minute
+
+	// transientDeviceStateClearInterval is how long the device has to read cleanly
+	// before the tolerance above starts over. A frontend whose target has moved
+	// alternates between reading the device and failing on it, so a single good
+	// read is not recovery and must not put the deadline out of reach.
+	transientDeviceStateClearInterval = 30 * time.Second
 )
+
+const (
+	// nvmeControllerStateConnecting is the bare nvme-cli state of a path the kernel
+	// is still bringing up.
+	nvmeControllerStateConnecting = "connecting"
+	// nvmeControllerStateResetting is the bare nvme-cli state of a path the kernel is
+	// re-establishing after an error.
+	nvmeControllerStateResetting = "resetting"
+)
+
+// transientNvmeDeviceStates are the states a path can be reported in while the
+// kernel is still working on it, or while the device the frontend wants is not
+// the one the path leads to.
+var transientNvmeDeviceStates = []string{
+	nvmeControllerStateConnecting,
+	nvmeControllerStateResetting,
+	initiator.NvmeControllerStateLive,
+	initiator.NvmeControllerStateDeleting,
+}
+
+func isTransientNvmeDeviceStateError(err error) bool {
+	for _, state := range transientNvmeDeviceStates {
+		if strings.Contains(err.Error(), fmt.Sprintf("%s state", state)) {
+			return true
+		}
+	}
+	return false
+}
+
+func (ef *EngineFrontend) forgetTransientDeviceState() {
+	ef.transientDeviceStateSince = time.Time{}
+	ef.lastTransientDeviceStateAt = time.Time{}
+}
 
 type NvmeTCPPath struct {
 	TargetIP   string
@@ -186,7 +244,11 @@ func getUblkNumberOfQueue(ublkNumberOfQueue int32) int32 {
 }
 
 func NewEngineFrontend(engineFrontendName, engineName, volumeName, frontend string, specSize uint64, ublkQueueDepth, ublkNumberOfQueue int32,
-	engineFrontendUpdateCh chan interface{}) *EngineFrontend {
+	engineFrontendUpdateCh chan interface{}, newServiceClient ServiceClientFactory) *EngineFrontend {
+	if newServiceClient == nil {
+		newServiceClient = GetServiceClient
+	}
+
 	log := logrus.StandardLogger().WithFields(logrus.Fields{
 		"engineFrontendName": engineFrontendName,
 		"engineName":         engineName,
@@ -234,6 +296,8 @@ func NewEngineFrontend(engineFrontendName, engineName, volumeName, frontend stri
 		UpdateCh: engineFrontendUpdateCh,
 		stopCh:   make(chan struct{}),
 		log:      safelog.NewSafeLogger(log),
+
+		newServiceClient: newServiceClient,
 	}
 }
 
@@ -395,7 +459,7 @@ func (ef *EngineFrontend) setRemoteEngineTargetANAState(targetIP, engineName str
 	}
 
 	engineAddress := net.JoinHostPort(targetIP, strconv.Itoa(types.SPDKServicePort))
-	engineClient, err := GetServiceClient(engineAddress)
+	engineClient, err := ef.newServiceClient(engineAddress)
 	if err != nil {
 		return errors.Wrapf(err, "failed to get SPDK client for engine %s at %s", engineName, engineAddress)
 	}
@@ -740,7 +804,7 @@ func (ef *EngineFrontend) Delete(spdkClient *spdkclient.Client) (err error) {
 	ef.log.WithField("hasInitiator", ef.initiator != nil).Info("Deleting engine frontend")
 
 	if ef.initiator != nil {
-		if _, err := ef.initiator.Stop(spdkClient, true, true, true); err != nil {
+		if _, err := ef.initiator.Stop(spdkClient, true, false, false); err != nil {
 			return err
 		}
 		ef.initiator = nil
@@ -857,7 +921,7 @@ func (ef *EngineFrontend) createNvmeTcpFrontend(spdkClient *spdkclient.Client, t
 	// In the expansion flow we MUST NOT disconnect the NVMe target.
 	//
 	// Technical Reason:
-	// 1. If we disconnect while the dm-linear device is still active (suspended but open),
+	// 1. If we disconnect while the dm-linear device is still active and open,
 	//    the Linux kernel cannot fully release the /dev/nvmeXnX resource, leading to
 	//    a "zombie" device node.
 	// 2. When we reconnect later, the kernel will detect a naming conflict and assign
@@ -883,6 +947,7 @@ func (ef *EngineFrontend) newNvmeTcpInitiator() (i *initiator.Initiator, nqn, ng
 
 	nvmeTCPInfo := &initiator.NVMeTCPInfo{
 		SubsystemNQN: nqn,
+		NrIoQueues:   ef.NvmeTcpFrontend.NrIoQueues,
 	}
 	i, err = initiator.NewInitiator(ef.VolumeName, initiator.HostProc, nvmeTCPInfo, nil)
 	if err != nil {
@@ -1093,7 +1158,7 @@ func (ef *EngineFrontend) Expand(ctx context.Context, spdkClient *spdkclient.Cli
 		targetAddress = net.JoinHostPort(ef.NvmeTcpFrontend.TargetIP, strconv.Itoa(int(ef.NvmeTcpFrontend.TargetPort)))
 	}
 
-	engineSpdkClient, err := GetServiceClient(ef.getEngineServiceAddress())
+	engineSpdkClient, err := ef.newServiceClient(ef.getEngineServiceAddress())
 	if err != nil {
 		ef.Unlock()
 		return errors.Wrapf(err, "failed to get SPDK client to expand engine frontend %v", ef.Name)
@@ -1141,18 +1206,8 @@ func (ef *EngineFrontend) Expand(ctx context.Context, spdkClient *spdkclient.Cli
 	}
 
 	// Phase 2: Long-running operations without lock.
-	suspended, err := ef.prepareExpansion()
-	if err != nil {
+	if err := ef.validateExpansionFrontend(); err != nil {
 		return errors.Wrap(err, "prepare raid for expansion failed")
-	}
-	if suspended {
-		defer func() {
-			if ef.initiator != nil {
-				if frontendErr := ef.initiator.Resume(); frontendErr != nil {
-					retErr = multierr.Append(retErr, errors.Wrapf(frontendErr, "original error; resume failed"))
-				}
-			}
-		}()
 	}
 
 	if err := engineSpdkClient.EngineExpand(ctx, engineName, size); err != nil {
@@ -1172,17 +1227,31 @@ func (ef *EngineFrontend) Expand(ctx context.Context, spdkClient *spdkclient.Cli
 		return nil
 	}
 
+	// From here on the backend has already grown to size. A failure below means the
+	// frontend (nvme path / dm table) has not caught up yet, not that anything is
+	// broken: treat it the same as a backend partial failure (soft, retryable, keep
+	// SpecSize at originalSize) instead of a hard error, so the frontend instance is
+	// not flagged Error and the volume is not force detached/reattached over what is
+	// often just a transient dm resize timeout under heavy I/O.
 	if targetAddress != "" {
 		if err := ef.handleFrontend(spdkClient, targetAddress); err != nil {
-			return errors.Wrap(err, "failed to handle frontend")
+			backendExpansionError = errors.Wrap(err, "failed to handle frontend").Error()
+			backendExpansionFailedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			ef.log.Warnf("Engine %s expanded backend to %v but frontend handling failed; keeping engine frontend size at %v: %v",
+				engineName, size, originalSize, backendExpansionError)
+			return nil
 		}
 	}
 
 	// It waits for the kernel to recognize the new physical NVMe capacity
 	// and then reloads the dm table to propagate the size change up to the volume.
 	if frontend != types.FrontendEmpty && ef.initiator != nil {
-		if err := ef.initiator.SyncDmDeviceSize(size); err != nil {
-			ef.log.WithError(err).Warnf("failed to sync linear dm device size during engine %s expansion", engineName)
+		if err := ef.syncDmDeviceSizeForExpansion(size); err != nil {
+			backendExpansionError = errors.Wrapf(err, "failed to sync linear dm device size during engine %s expansion", engineName).Error()
+			backendExpansionFailedAt = time.Now().UTC().Format(time.RFC3339Nano)
+			ef.log.Warnf("Engine %s expanded backend to %v but frontend dm resize failed; keeping engine frontend size at %v: %v",
+				engineName, size, originalSize, backendExpansionError)
+			return nil
 		}
 	}
 
@@ -1306,20 +1375,44 @@ func (ef *EngineFrontend) finishExpansion(fromSize uint64, expanded bool, size u
 	ef.isExpanding = false
 }
 
-func (ef *EngineFrontend) prepareExpansion() (engineFrontendSuspended bool, err error) {
+func (ef *EngineFrontend) validateExpansionFrontend() error {
 	switch ef.Frontend {
 	case types.FrontendUBLK:
-		return false, fmt.Errorf("not support ublk frontend for expansion for engine %s", ef.Name)
-	case types.FrontendSPDKTCPBlockdev:
-		if ef.Endpoint != "" {
-			ef.log.Info("Suspending engine frontend")
-			if err := ef.initiator.Suspend(false, false); err != nil {
-				return false, errors.Wrapf(err, "failed to suspend engine frontend %s", ef.Name)
-			}
-			return true, nil
-		}
+		return fmt.Errorf("not support ublk frontend for expansion for engine %s", ef.Name)
 	}
-	return false, nil
+	return nil
+}
+
+func (ef *EngineFrontend) syncDmDeviceSizeForExpansion(size uint64) (err error) {
+	if err := ef.initiator.WaitForDeviceSize(size); err != nil {
+		return errors.Wrapf(err, "failed to wait for dm device %s to reach size %v", ef.Name, size)
+	}
+
+	if ef.Endpoint != "" {
+		ef.log.Infof("Suspending engine frontend for dm resize to %v", size)
+		// noflush+nolockfs: the reload only grows the existing target's length, the
+		// underlying device is unchanged, so there is no need to wait for in-flight
+		// I/O to drain or freeze a mounted fs before swapping the table. A flushing
+		// suspend can block past DmsetupTimeout under sustained write throughput.
+		if err := ef.initiator.Suspend(true, true, helpertypes.DmsetupTimeout); err != nil {
+			return errors.Wrapf(err, "failed to suspend engine frontend %s for dm resize to %v", ef.Name, size)
+		}
+
+		defer func() {
+			if resumeErr := ef.initiator.Resume(helpertypes.DmsetupTimeout); resumeErr != nil {
+				// The dm device may be left suspended after a reload failure, so record
+				// both the target size and whether the preceding reload also failed.
+				err = multierr.Append(err, errors.Wrapf(resumeErr,
+					"failed to resume engine frontend %s after dm resize to %v (reload error: %v)", ef.Name, size, err))
+			}
+		}()
+	}
+
+	if err := ef.initiator.ReloadDmDevice(); err != nil {
+		return errors.Wrapf(err, "failed to reload dm device %s to size %v", ef.Name, size)
+	}
+
+	return nil
 }
 
 // SuspendFrontend suspends the engine frontend. IO operations will be suspended.
@@ -1358,13 +1451,14 @@ func (ef *EngineFrontend) Suspend(_ *spdkclient.Client) (err error) {
 	case types.FrontendSPDKTCPBlockdev:
 		nvmeTCPInfo := &initiator.NVMeTCPInfo{
 			SubsystemNQN: ef.NvmeTcpFrontend.Nqn,
+			NrIoQueues:   ef.NvmeTcpFrontend.NrIoQueues,
 		}
 		i, err := initiator.NewInitiator(ef.VolumeName, initiator.HostProc, nvmeTCPInfo, nil)
 		if err != nil {
 			return errors.Wrapf(err, "failed to create initiator for suspending engine %s", ef.Name)
 		}
 
-		return i.Suspend(false, false)
+		return i.Suspend(false, false, helpertypes.DmsetupTimeout)
 	default:
 		// TODO: support ublk frontend suspend
 		return errors.Wrapf(ErrEngineFrontendLifecycleUnimplemented, "suspend frontend %s is unimplemented", ef.Frontend)
@@ -1405,6 +1499,7 @@ func (ef *EngineFrontend) Resume(_ *spdkclient.Client) (err error) {
 	case types.FrontendSPDKTCPBlockdev:
 		nvmeTCPInfo := &initiator.NVMeTCPInfo{
 			SubsystemNQN: ef.NvmeTcpFrontend.Nqn,
+			NrIoQueues:   ef.NvmeTcpFrontend.NrIoQueues,
 		}
 		i, err := initiator.NewInitiator(ef.VolumeName, initiator.HostProc, nvmeTCPInfo, nil)
 		if err != nil {
@@ -1412,7 +1507,7 @@ func (ef *EngineFrontend) Resume(_ *spdkclient.Client) (err error) {
 		}
 
 		ef.log.Info("Resuming engine frontend")
-		return i.Resume()
+		return i.Resume(helpertypes.DmsetupTimeout)
 	default:
 		// TODO: support ublk frontend resume
 		return errors.Wrapf(ErrEngineFrontendLifecycleUnimplemented, "resume frontend %s is unimplemented", ef.Frontend)
@@ -2247,7 +2342,7 @@ func (ef *EngineFrontend) resolveEngineNameByTargetAddress(targetAddress string)
 		return "", errors.Wrapf(ErrSwitchOverTargetInvalidInput, "invalid target address %s", targetAddress)
 	}
 
-	targetSpdkClient, err := GetServiceClient(targetAddress)
+	targetSpdkClient, err := ef.newServiceClient(targetAddress)
 	if err != nil {
 		return "", errors.Wrapf(ErrSwitchOverTargetInternal, "failed to get SPDK client for target address %s: %v", targetAddress, err)
 	}
@@ -2365,7 +2460,7 @@ func (ef *EngineFrontend) snapshotOperation(inputSnapshotName string, snapshotOp
 		}
 	}
 
-	engineSpdkClient, err := GetServiceClient(ef.getEngineServiceAddress())
+	engineSpdkClient, err := ef.newServiceClient(ef.getEngineServiceAddress())
 	if err != nil {
 		return "", errors.Wrapf(err, "failed to get SPDK client to perform snapshot operation %s for snapshot %q", snapshotOp, inputSnapshotName)
 	}
@@ -2397,14 +2492,14 @@ func (ef *EngineFrontend) suspend(noflush, nolockfs bool) error {
 	if ef.initiator == nil {
 		return fmt.Errorf("initiator is not initialized for engine frontend %s", ef.Name)
 	}
-	return ef.initiator.Suspend(noflush, nolockfs)
+	return ef.initiator.Suspend(noflush, nolockfs, helpertypes.DmsetupTimeout)
 }
 
 func (ef *EngineFrontend) resume() error {
 	if ef.initiator == nil {
 		return fmt.Errorf("initiator is not initialized for engine frontend %s", ef.Name)
 	}
-	return ef.initiator.Resume()
+	return ef.initiator.Resume(helpertypes.DmsetupTimeout)
 }
 
 // ValidateAndUpdate validates the engine frontend (initiator-side) state and updates
@@ -2512,6 +2607,7 @@ func (ef *EngineFrontend) validateAndUpdateNvmeTcpFrontend() (err error) {
 		if ef.initiator == nil {
 			nvmeTCPInfo := &initiator.NVMeTCPInfo{
 				SubsystemNQN: ef.NvmeTcpFrontend.Nqn,
+				NrIoQueues:   ef.NvmeTcpFrontend.NrIoQueues,
 			}
 			i, err := initiator.NewInitiator(ef.VolumeName, initiator.HostProc, nvmeTCPInfo, nil)
 			if err != nil {
@@ -2523,13 +2619,30 @@ func (ef *EngineFrontend) validateAndUpdateNvmeTcpFrontend() (err error) {
 			return fmt.Errorf("invalid initiator with nil NvmeTcpInfo")
 		}
 		if err := ef.loadInitiatorNVMeDeviceInfo(ef.initiator.NVMeTCPInfo.TransportAddress, ef.initiator.NVMeTCPInfo.TransportServiceID, ef.initiator.NVMeTCPInfo.SubsystemNQN); err != nil {
-			if strings.Contains(err.Error(), "connecting state") ||
-				strings.Contains(err.Error(), "resetting state") ||
-				strings.Contains(err.Error(), "live state") {
-				ef.log.WithError(err).Warn("Ignored to validate and update engine frontend, because the device is still in a transient state")
+			if isTransientNvmeDeviceStateError(err) {
+				now := time.Now()
+				if ef.transientDeviceStateSince.IsZero() {
+					ef.transientDeviceStateSince = now
+				}
+				ef.lastTransientDeviceStateAt = now
+				if waited := now.Sub(ef.transientDeviceStateSince); waited < maxTransientDeviceStateDuration {
+					ef.log.WithError(err).Warnf("Ignored to validate and update engine frontend, because the device has been in a transient state for %v", waited.Truncate(time.Second))
+					return nil
+				}
+				ef.forgetTransientDeviceState()
+				return errors.Wrapf(err, "device of engine frontend %s stayed in a transient state for over %v", ef.Name, maxTransientDeviceStateDuration)
+			}
+			// Losing the race for the per-volume initiator lock says nothing about the
+			// health of the frontend, so leave the state to the next validation round.
+			if strings.Contains(err.Error(), helpertypes.ErrorMessageFailedToGetInitiatorLock) {
+				ef.log.WithError(err).Warn("Ignored to validate and update engine frontend, because another operation holds the initiator lock")
 				return nil
 			}
 			return err
+		}
+		// A clean read can be intermittent while a stale target path is still present.
+		if !ef.transientDeviceStateSince.IsZero() && time.Since(ef.lastTransientDeviceStateAt) >= transientDeviceStateClearInterval {
+			ef.forgetTransientDeviceState()
 		}
 		if err := ef.loadInitiatorEndpoint(ef.dmDeviceIsBusy); err != nil {
 			return err

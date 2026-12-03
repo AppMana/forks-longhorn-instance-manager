@@ -5,13 +5,13 @@ package cmd
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 
 	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 
@@ -22,29 +22,33 @@ import (
 	"github.com/longhorn/longhorn-instance-manager/pkg/util"
 )
 
-func StartCmd() cli.Command {
-	return cli.Command{
+func StartCmd() *cli.Command {
+	return &cli.Command{
 		Name: "daemon",
 		Flags: []cli.Flag{
-			cli.StringFlag{Name: "listen", Value: "0.0.0.0:8500"},
-			cli.StringFlag{Name: "logs-dir", Value: `C:\var\log\longhorn\instances`},
-			cli.StringFlag{Name: "port-range", Value: "10000-20000"},
+			&cli.StringFlag{Name: "listen", Value: "0.0.0.0:8500"},
+			&cli.StringFlag{Name: "logs-dir", Value: `C:\var\log\longhorn\instances`},
+			&cli.StringFlag{Name: "port-range", Value: "10000-20000"},
 			// Accepted for manifest parity. Windows V1 intentionally does not load SPDK.
-			cli.StringFlag{Name: "spdk-port-range", Value: "20001-30000"},
-			cli.BoolFlag{Name: "spdk-enabled"},
+			&cli.StringFlag{Name: "spdk-port-range", Value: "20001-30000"},
+			&cli.BoolFlag{Name: "spdk-enabled"},
 		},
-		Action: func(c *cli.Context) {
+		Action: func(_ context.Context, c *cli.Command) error {
 			if c.Bool("spdk-enabled") {
-				logrus.Fatal("the Windows instance manager supports the V1 data engine only")
+				err := fmt.Errorf("the Windows instance manager supports the V1 data engine only")
+				logrus.Fatal(err)
+				return err
 			}
 			if err := startWindows(c); err != nil {
 				logrus.WithError(err).Fatal("Failed to run Windows instance manager")
+				return err
 			}
+			return nil
 		},
 	}
 }
 
-func startWindows(c *cli.Context) error {
+func startWindows(c *cli.Command) error {
 	logsDir := c.String("logs-dir")
 	if err := util.SetUpLogger(logsDir); err != nil {
 		return err
@@ -57,28 +61,28 @@ func startWindows(c *cli.Context) error {
 		return err
 	}
 
-	manager, processServer, processListener, err := setupProcessManagerGRPCServer(ctx, c.String("port-range"), logsDir, addresses[types.ProcessManagerGrpcService])
+	var serverTLSConfig *tls.Config
+	var clientTLSConfig *tls.Config
+	if tlsDir := c.String("tls-dir"); tlsDir != "" {
+		serverTLSConfig, clientTLSConfig, err = loadTLSConfigsFromDir(tlsDir)
+		if err != nil {
+			logrus.WithError(err).Warnf("Failed to initialize TLS from %v; starting without TLS", tlsDir)
+		}
+	}
+	if serverTLSConfig != nil {
+		logrus.Info("Creating Windows instance manager gRPC servers with mTLS auth")
+	} else {
+		logrus.Info("Creating Windows instance manager gRPC servers with no auth")
+	}
+
+	manager, processServer, processListener, err := setupProcessManagerGRPCServer(ctx, c.String("port-range"), logsDir, addresses[types.ProcessManagerGrpcService], serverTLSConfig)
 	if err != nil {
 		return err
 	}
 
-	var tlsConfig *tls.Config
-	if tlsDir := c.GlobalString("tls-dir"); tlsDir != "" {
-		tlsDir = util.ResolveContainerMountPath(tlsDir)
-		tlsConfig, err = util.LoadServerTLS(
-			filepath.Join(tlsDir, "ca.crt"), filepath.Join(tlsDir, "tls.crt"), filepath.Join(tlsDir, "tls.key"),
-			"longhorn-backend.longhorn-system")
-		if err != nil {
-			logrus.WithError(err).Warnf("Failed to add TLS key pair from %v", tlsDir)
-		}
-	}
-	if tlsConfig != nil {
-		logrus.Info("Creating Windows proxy gRPC server with mTLS auth")
-	} else {
-		logrus.Info("Creating Windows proxy gRPC server with no auth")
-	}
+	spdkClientAddr := toClientAddress(addresses[types.SpdkGrpcService])
 	proxyServer, proxyListener, err := setupProxyGRPCServer(ctx, logsDir,
-		addresses[types.ProxyGRPCService], addresses[types.DiskGrpcService], addresses[types.SpdkGrpcService], tlsConfig)
+		addresses[types.ProxyGRPCService], spdkClientAddr, serverTLSConfig, clientTLSConfig)
 	if err != nil {
 		return err
 	}

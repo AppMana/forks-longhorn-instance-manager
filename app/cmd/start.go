@@ -10,14 +10,13 @@ import (
 	_ "net/http/pprof" // for runtime profiling
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/cockroachdb/errors"
 	"github.com/sirupsen/logrus"
-	"github.com/urfave/cli"
+	"github.com/urfave/cli/v3"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/keepalive"
@@ -45,36 +44,38 @@ const (
 	spdkTgtStopTimeout = 120 * time.Second
 )
 
-func StartCmd() cli.Command {
-	return cli.Command{
+func StartCmd() *cli.Command {
+	return &cli.Command{
 		Name: "daemon",
 		Flags: []cli.Flag{
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "listen",
 				Value: "localhost:8500",
 				Usage: "specifies the server endpoint to listen on supported protocols are 'tcp' and 'unix'. The proxy server will be listening on the next port.",
 			},
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "logs-dir",
 				Value: "/var/log/instances",
 			},
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "port-range",
 				Value: "10000-20000",
 			},
-			cli.StringFlag{
+			&cli.StringFlag{
 				Name:  "spdk-port-range",
 				Value: "20001-30000",
 			},
-			cli.BoolFlag{
+			&cli.BoolFlag{
 				Name:  "spdk-enabled",
 				Usage: "enable SPDK support",
 			},
 		},
-		Action: func(c *cli.Context) {
-			if err := start(c); err != nil {
+		Action: func(_ context.Context, c *cli.Command) error {
+			err := start(c)
+			if err != nil {
 				logrus.WithError(err).Fatal("Failed to run start command")
 			}
+			return err
 		},
 	}
 }
@@ -139,7 +140,7 @@ func unfreezeFilesystems() error {
 	return nil
 }
 
-func start(c *cli.Context) (err error) {
+func start(c *cli.Command) (err error) {
 	listen := c.String("listen")
 	logsDir := c.String("logs-dir")
 	processPortRange := c.String("port-range")
@@ -165,21 +166,17 @@ func start(c *cli.Context) (err error) {
 		}
 	}
 
-	// setup tls config
-	var tlsConfig *tls.Config
-	tlsDir := c.GlobalString("tls-dir")
+	var serverTLSConfig *tls.Config
+	var clientTLSConfig *tls.Config
+	tlsDir := c.String("tls-dir")
 	if tlsDir != "" {
-		tlsConfig, err = util.LoadServerTLS(
-			filepath.Join(tlsDir, "ca.crt"),
-			filepath.Join(tlsDir, "tls.crt"),
-			filepath.Join(tlsDir, "tls.key"),
-			"longhorn-backend.longhorn-system")
+		serverTLSConfig, clientTLSConfig, err = loadTLSConfigsFromDir(tlsDir)
 		if err != nil {
-			logrus.WithError(err).Warnf("Failed to add TLS key pair from %v", tlsDir)
+			logrus.WithError(err).Warnf("Failed to initialize TLS from %v; starting without TLS", tlsDir)
 		}
 	}
 
-	if tlsConfig != nil {
+	if serverTLSConfig != nil {
 		logrus.Info("Creating gRPC server with mtls auth")
 	} else {
 		logrus.Info("Creating gRPC server with no auth")
@@ -207,8 +204,10 @@ func start(c *cli.Context) (err error) {
 	servers := map[string]*grpc.Server{}
 	listeners := map[string]net.Listener{}
 
+	spdkClientAddr := toClientAddress(addresses[types.SpdkGrpcService])
+
 	// Start disk server
-	diskGRPCServer, diskGRPCListener, err := setupDiskGRPCServer(ctx, addresses[types.DiskGrpcService], addresses[types.SpdkGrpcService], spdkEnabled)
+	diskGRPCServer, diskGRPCListener, err := setupDiskGRPCServer(ctx, addresses[types.DiskGrpcService], spdkClientAddr, spdkEnabled, serverTLSConfig, clientTLSConfig)
 	if err != nil {
 		logrus.WithError(err).Errorf("Failed to setup %s", types.DiskGrpcService)
 		return err
@@ -218,8 +217,8 @@ func start(c *cli.Context) (err error) {
 
 	// Start instance server
 	instanceGRPCServer, instanceRPCListener, err := setupInstanceGRPCServer(ctx, logsDir,
-		addresses[types.InstanceGrpcService], addresses[types.ProcessManagerGrpcService],
-		addresses[types.SpdkGrpcService], tlsConfig, spdkEnabled)
+		addresses[types.InstanceGrpcService], toClientAddress(addresses[types.ProcessManagerGrpcService]),
+		spdkClientAddr, serverTLSConfig, clientTLSConfig, spdkEnabled)
 	if err != nil {
 		logrus.WithError(err).Errorf("Failed to set up %s", types.InstanceGrpcService)
 		return err
@@ -229,7 +228,7 @@ func start(c *cli.Context) (err error) {
 
 	// Start proxy server
 	proxyGRPCServer, proxyGRPCListener, err := setupProxyGRPCServer(ctx, logsDir,
-		addresses[types.ProxyGRPCService], addresses[types.DiskGrpcService], addresses[types.SpdkGrpcService], tlsConfig)
+		addresses[types.ProxyGRPCService], spdkClientAddr, serverTLSConfig, clientTLSConfig)
 	if err != nil {
 		logrus.WithError(err).Errorf("Failed to set up %s", types.ProxyGRPCService)
 		return err
@@ -238,7 +237,7 @@ func start(c *cli.Context) (err error) {
 	listeners[types.ProxyGRPCService] = proxyGRPCListener
 
 	// Start process-manager server
-	pm, pmGRPCServer, pmGRPCListener, err := setupProcessManagerGRPCServer(ctx, processPortRange, logsDir, addresses[types.ProcessManagerGrpcService])
+	pm, pmGRPCServer, pmGRPCListener, err := setupProcessManagerGRPCServer(ctx, processPortRange, logsDir, addresses[types.ProcessManagerGrpcService], serverTLSConfig)
 	if err != nil {
 		logrus.WithError(err).Errorf("Failed to set up %s", types.ProcessManagerGrpcService)
 		return err
@@ -248,7 +247,7 @@ func start(c *cli.Context) (err error) {
 
 	// Start spdk server
 	if spdkEnabled {
-		spdkGRPCServer, spdkGRPCListener, err := setupSPDKGRPCServer(ctx, spdkPortRange, addresses[types.SpdkGrpcService])
+		spdkGRPCServer, spdkGRPCListener, err := setupSPDKGRPCServer(ctx, spdkPortRange, addresses[types.SpdkGrpcService], serverTLSConfig, clientTLSConfig)
 		if err != nil {
 			logrus.WithError(err).Errorf("Failed to set up %s", types.SpdkGrpcService)
 			return err
@@ -311,14 +310,14 @@ func start(c *cli.Context) (err error) {
 	return nil
 }
 
-func setupDiskGRPCServer(ctx context.Context, listen, spdkServiceAddress string, spdkEnabled bool) (*grpc.Server, net.Listener, error) {
-	srv, err := disk.NewServer(ctx, spdkEnabled, spdkServiceAddress)
+func setupDiskGRPCServer(ctx context.Context, listen, spdkServiceAddress string, spdkEnabled bool, serverTLSConfig, clientTLSConfig *tls.Config) (*grpc.Server, net.Listener, error) {
+	srv, err := disk.NewServer(ctx, spdkEnabled, spdkServiceAddress, clientTLSConfig)
 	if err != nil {
 		return nil, nil, err
 	}
 	hc := health.NewDiskHealthCheckServer(srv)
 
-	grpcServer, rpcListener, err := util.NewServer(listen, nil,
+	grpcServer, rpcListener, err := util.NewServer(listen, serverTLSConfig,
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,
@@ -335,19 +334,19 @@ func setupDiskGRPCServer(ctx context.Context, listen, spdkServiceAddress string,
 	return grpcServer, rpcListener, nil
 }
 
-func setupSPDKGRPCServer(ctx context.Context, portRange, listen string) (*grpc.Server, net.Listener, error) {
+func setupSPDKGRPCServer(ctx context.Context, portRange, listen string, serverTLSConfig, clientTLSConfig *tls.Config) (*grpc.Server, net.Listener, error) {
 	portStart, portEnd, err := util.ParsePortRange(portRange)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	srv, err := spdk.NewServer(ctx, portStart, portEnd)
+	srv, err := spdk.NewServer(ctx, portStart, portEnd, spdk.NewServiceClientFactory(clientTLSConfig))
 	if err != nil {
 		return nil, nil, err
 	}
 	hc := health.NewSPDKHealthCheckServer(srv)
 
-	grpcServer, grpcListener, err := util.NewServer(listen, nil,
+	grpcServer, grpcListener, err := util.NewServer(listen, serverTLSConfig,
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,
@@ -364,14 +363,14 @@ func setupSPDKGRPCServer(ctx context.Context, portRange, listen string) (*grpc.S
 	return grpcServer, grpcListener, nil
 }
 
-func setupInstanceGRPCServer(ctx context.Context, logsDir, listen, processManagerServiceAddress, spdkServiceAddress string, tlsConfig *tls.Config, spdkEnabled bool) (*grpc.Server, net.Listener, error) {
-	srv, err := instance.NewServer(ctx, logsDir, processManagerServiceAddress, spdkServiceAddress, spdkEnabled)
+func setupInstanceGRPCServer(ctx context.Context, logsDir, listen, processManagerServiceAddress, spdkServiceAddress string, serverTLSConfig, clientTLSConfig *tls.Config, spdkEnabled bool) (*grpc.Server, net.Listener, error) {
+	srv, err := instance.NewServer(ctx, logsDir, processManagerServiceAddress, spdkServiceAddress, clientTLSConfig, spdkEnabled)
 	if err != nil {
 		return nil, nil, err
 	}
 	hc := health.NewInstanceHealthCheckServer(srv)
 
-	grpcServer, grpcListener, err := util.NewServer(listen, tlsConfig,
+	grpcServer, grpcListener, err := util.NewServer(listen, serverTLSConfig,
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             10 * time.Second,
 			PermitWithoutStream: true,

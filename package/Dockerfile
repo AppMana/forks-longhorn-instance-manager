@@ -1,5 +1,5 @@
 # Stage 1: build binary from go source code
-FROM  registry.suse.com/bci/golang:1.26@sha256:9b829b1026dac4281baa0715c4dd975735665d5ff843b0e1cd20e3fbbde95302 AS gobuilder
+FROM  registry.suse.com/bci/golang:1.26@sha256:85733315d29dd631fa4f586e719703974a9980a7e6603d4b5c3f9667f11122d9 AS gobuilder
 
 ARG ARCH=amd64
 ARG SRC_BRANCH=master
@@ -8,7 +8,8 @@ ARG SRC_TAG
 RUN zypper -n ref && \
     zypper update -y
 
-RUN zypper -n install jq wget
+RUN zypper -n install jq wget && \
+    rm -rf /var/cache/zypp/*
 
 ENV GOLANG_ARCH_amd64=amd64 GOLANG_ARCH_arm64=arm64 GOLANG_ARCH_s390x=s390x GOLANG_ARCH=GOLANG_ARCH_${ARCH} \
     GOPATH=/go PATH=/go/bin:/usr/local/go/bin:${PATH} SHELL=/bin/bash
@@ -33,7 +34,7 @@ RUN export GRPC_HEALTH_PROBE_DOWNLOAD_URL=$(wget -qO- https://api.github.com/rep
     chmod +x /usr/local/bin/grpc_health_probe
 
 # Stage 2: build binary from c source code
-FROM registry.suse.com/bci/bci-base:15.7@sha256:c2b0859ac7ceaf22c2d75a05c931dd7976dc0ac75e1a3a5f3c14380fcc3fb029 AS cbuilder
+FROM registry.suse.com/bci/bci-base:15.7@sha256:a1bff75c7ab3d66c8423e3f2370838d5dbed077a4133e9f38a98d7525a630958 AS cbuilder
 
 ARG ARCH=amd64
 ARG SRC_BRANCH=master
@@ -43,7 +44,8 @@ ARG SRC_TAG
 RUN zypper -n ref && \
     zypper update -y
 
-RUN zypper -n install cmake gcc gcc13 xsltproc docbook-xsl-stylesheets git python311 python311-pip fuse3-devel jq nasm
+RUN zypper -n install cmake gcc gcc13 xsltproc docbook-xsl-stylesheets git python311 python311-pip fuse3-devel jq nasm && \
+    rm -rf /var/cache/zypp/*
 
 RUN ln -sf /usr/bin/python3.11 /usr/local/bin/python && \
     ln -sf /usr/bin/python3.11 /usr/local/bin/python3 && \
@@ -84,7 +86,7 @@ RUN export REPO_OVERRIDE="" && \
     bash /usr/src/dep-versions/scripts/build-nvme-cli.sh "${REPO_OVERRIDE}" "${COMMIT_ID_OVERRIDE}"
 
 # Stage 3: copy binaries to release image
-FROM registry.suse.com/bci/bci-base:15.7@sha256:c2b0859ac7ceaf22c2d75a05c931dd7976dc0ac75e1a3a5f3c14380fcc3fb029 AS release
+FROM registry.suse.com/bci/bci-base:15.7@sha256:a1bff75c7ab3d66c8423e3f2370838d5dbed077a4133e9f38a98d7525a630958 AS release
 
 ARG ARCH=amd64
 
@@ -92,15 +94,14 @@ ARG ARCH=amd64
 RUN zypper -n ref && \
     zypper update -y
 
-RUN zypper -n install kmod jq util-linux procps awk qemu-tools e2fsprogs xfsprogs python311-base device-mapper netcat fuse3-devel logrotate libcmocka-devel
+RUN zypper -n install kmod jq util-linux procps awk qemu-tools e2fsprogs xfsprogs python311-base device-mapper netcat libfuse3-3 logrotate && \
+    zypper -n install cifs-utils && \
+    zypper -n install sg3_utils iproute2 && \
+    zypper -n install util-linux-systemd nfs-client nfs4-acl-tools && \
+    zypper clean -a
 
 RUN ln -sf /usr/bin/python3.11 /usr/local/bin/python && \
     ln -sf /usr/bin/python3.11 /usr/local/bin/python3
-
-RUN zypper -n install cifs-utils
-RUN zypper -n install sg3_utils iproute2
-RUN zypper -n install util-linux-systemd nfs-client nfs4-acl-tools
-RUN zypper clean -a
 
 # Install SPDK dependencies
 COPY --from=cbuilder /usr/src/spdk/scripts /usr/src/spdk/scripts
@@ -108,6 +109,12 @@ COPY --from=cbuilder /usr/src/spdk/include /usr/src/spdk/include
 RUN for i in {1..10}; do \
         bash /usr/src/spdk/scripts/pkgdep.sh && break || sleep 1; \
     done
+
+# pkgdep.sh (since SPDK longhorn-v26.05) sets up a Python venv with pip,
+# which is only needed at build time and carries known vulnerabilities
+# (including its vendored dependencies). Remove it from the runtime image.
+# https://github.com/longhorn/spdk/blob/efc102055ebb8123d1215089cb3f2c4693af629b/scripts/pkgdep/helpers.sh
+RUN /var/spdk/dependencies/pip/bin/python -m pip uninstall -y pip
 
 # Copy pre-built binaries from cbuilder and gobuilder
 COPY --from=gobuilder \
@@ -144,10 +151,12 @@ RUN find /usr/lib64 -depth -type f -name 'wininst-*.exe' -exec rm -f {} \;
 
 RUN ldconfig
 
-COPY bin/longhorn-instance-manager /usr/local/bin/
-COPY package/instance-manager /usr/local/bin/
-COPY package/instance-manager-v2-prestop /usr/local/bin/
-COPY package/exec-logrotate /usr/local/bin/
+COPY --chmod=0755 bin/longhorn-instance-manager /usr/local/bin/
+COPY --chmod=0755 package/instance-manager /usr/local/bin/
+COPY --chmod=0755 package/instance-manager-v2-prestop /usr/local/bin/
+COPY --chmod=0755 package/instance-manager-liveness-probe /usr/local/bin/
+COPY --chmod=0755 package/exec-logrotate /usr/local/bin/
+COPY --chmod=0755 package/start-spdk-tgt /usr/local/bin/
 
 # Verify the dependencies for the binaries
 RUN ldd /usr/local/bin/* /usr/local/sbin/* /usr/sbin/* | grep "not found" && exit 1 || true
