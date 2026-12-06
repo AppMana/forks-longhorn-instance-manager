@@ -2,6 +2,8 @@ module github.com/longhorn/longhorn-instance-manager
 
 go 1.26.0
 
+toolchain go1.26.6
+
 require (
 	github.com/cockroachdb/errors v1.14.0
 	github.com/google/uuid v1.6.0
