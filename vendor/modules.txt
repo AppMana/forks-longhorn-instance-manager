@@ -350,7 +350,7 @@ github.com/kr/pretty
 # github.com/kr/text v0.2.0
 ## explicit
 github.com/kr/text
-# github.com/longhorn/backupstore v0.0.0-20260922010936-57b3845ad4ef => github.com/AppMana/forks-backupstore v0.0.0-20261203164423-49874c54a7b7
+# github.com/longhorn/backupstore v0.0.0-20260922010936-57b3845ad4ef => github.com/AppMana/forks-backupstore v0.0.0-20261206180309-cafbca7dc277
 ## explicit; go 1.25.10
 github.com/longhorn/backupstore
 github.com/longhorn/backupstore/azblob
@@ -395,7 +395,7 @@ github.com/longhorn/go-spdk-helper/pkg/spdk/setup
 github.com/longhorn/go-spdk-helper/pkg/spdk/types
 github.com/longhorn/go-spdk-helper/pkg/types
 github.com/longhorn/go-spdk-helper/pkg/util
-# github.com/longhorn/longhorn-engine v1.14.0-dev-20260823.0.20260922023414-9a022a7378f2 => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206160833-901c65a9859d
+# github.com/longhorn/longhorn-engine v1.14.0-dev-20260823.0.20260922023414-9a022a7378f2 => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206181640-d640025d3f5d
 ## explicit; go 1.26.0
 github.com/longhorn/longhorn-engine/pkg/backingfile
 github.com/longhorn/longhorn-engine/pkg/controller/client
@@ -424,7 +424,7 @@ github.com/longhorn/longhorn-spdk-engine/pkg/spdk/disk/virtio-scsi
 github.com/longhorn/longhorn-spdk-engine/pkg/types
 github.com/longhorn/longhorn-spdk-engine/pkg/util
 github.com/longhorn/longhorn-spdk-engine/pkg/util/broadcaster
-# github.com/longhorn/sparse-tools v0.0.0-20260423074222-280e61de741a => github.com/AppMana/forks-sparse-tools v0.0.0-20261206154435-f65388e6b7d3
+# github.com/longhorn/sparse-tools v0.0.0-20260423074222-280e61de741a => github.com/AppMana/forks-sparse-tools v0.0.0-20261206180730-2b4521ac8fc9
 ## explicit; go 1.24.0
 github.com/longhorn/sparse-tools/sparse
 github.com/longhorn/sparse-tools/stats
@@ -996,9 +996,9 @@ sigs.k8s.io/structured-merge-diff/v6/value
 ## explicit; go 1.22
 sigs.k8s.io/yaml
 # github.com/gostor/gotgt => github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb
-# github.com/longhorn/backupstore => github.com/AppMana/forks-backupstore v0.0.0-20261203164423-49874c54a7b7
+# github.com/longhorn/backupstore => github.com/AppMana/forks-backupstore v0.0.0-20261206180309-cafbca7dc277
 # github.com/longhorn/go-common-libs => github.com/AppMana/forks-go-common-libs v0.0.0-20261203164207-be87537f4595
 # github.com/longhorn/go-iscsi-helper => github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261203164250-621694fb0aad
-# github.com/longhorn/longhorn-engine => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206160833-901c65a9859d
+# github.com/longhorn/longhorn-engine => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206181640-d640025d3f5d
 # github.com/longhorn/longhorn-spdk-engine => github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261203163902-1d2db937ff28
-# github.com/longhorn/sparse-tools => github.com/AppMana/forks-sparse-tools v0.0.0-20261206154435-f65388e6b7d3
+# github.com/longhorn/sparse-tools => github.com/AppMana/forks-sparse-tools v0.0.0-20261206180730-2b4521ac8fc9
