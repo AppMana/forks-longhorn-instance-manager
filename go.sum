@@ -8,12 +8,12 @@ github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261203164250-621694fb0aad h1:E
 github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261203164250-621694fb0aad/go.mod h1:jxs94JThYN+ZVoHZgXMU0ZSEpTecfRVSp09iYTtU2vo=
 github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb h1:+Z8jaPfX/AcX5xBNzhESQF8VIJjA2gpVMFB9cREUuDg=
 github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb/go.mod h1:fTOB6SNpGEgLaXuUH9JrwGbIx6jJM6E+IJSqUXk6TbE=
-github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206181640-d640025d3f5d h1:n6otDzqLcf4BNdpzf/TLgBfUhnF2ezcVPWAuCTfPyhU=
-github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261206181640-d640025d3f5d/go.mod h1:5cvTL3x8voj725BOVkoPmQgafU1RSBtEpt8/dPaNWis=
+github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261207164722-5ca7b18c02af h1:4K4TtobLJL/MxsV1kvBF3KjQ7rTMDibNb1JSRbjlGcs=
+github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261207164722-5ca7b18c02af/go.mod h1:axCVUXpSc3Vd/dARL8wPFsjFGw/+fEW/PlybS8ATjHQ=
 github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261203163902-1d2db937ff28 h1:VJAmTR9kO2fs2du3fjFe/PKT/I7ockU9nGA3/ePSVtI=
 github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261203163902-1d2db937ff28/go.mod h1:YUwG0VAu0ESrdxnmZAOY1fht2q4JhxpDqxSBJpxbt8c=
-github.com/AppMana/forks-sparse-tools v0.0.0-20261206180730-2b4521ac8fc9 h1:CsXU3faEYYvHjYDDhDZAPjBDcU6Bhk25DU2Zsm6DqIc=
-github.com/AppMana/forks-sparse-tools v0.0.0-20261206180730-2b4521ac8fc9/go.mod h1:CXt1mIfHMD5mNqX0lYX6Wq01qdAV8zZxQOwxQIkEyBQ=
+github.com/AppMana/forks-sparse-tools v0.0.0-20261207164649-0ca1d566c91e h1:RJMzXEmz0SyAYv2FxGdYwjDoUTsJN8JXueIhejjW2MI=
+github.com/AppMana/forks-sparse-tools v0.0.0-20261207164649-0ca1d566c91e/go.mod h1:CXt1mIfHMD5mNqX0lYX6Wq01qdAV8zZxQOwxQIkEyBQ=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.16.0 h1:JZg6HRh6W6U4OLl6lk7BZ7BLisIzM9dG1R50zUk9C/M=
 github.com/Azure/azure-sdk-for-go/sdk/azcore v1.16.0/go.mod h1:YL1xnZ6QejvQHWJrX/AvhFl4WW4rqHVoKspWNVwFk0M=
 github.com/Azure/azure-sdk-for-go/sdk/azidentity v1.8.0 h1:B/dfvscEQtew9dVuoxqxrUKKv8Ih2f55PydknDamU+g=
