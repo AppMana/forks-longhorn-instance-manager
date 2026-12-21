@@ -152,7 +152,7 @@ replace github.com/longhorn/go-common-libs => github.com/AppMana/forks-go-common
 
 replace github.com/longhorn/go-iscsi-helper => github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261221014923-5dada4372b6f
 
-replace github.com/longhorn/longhorn-engine => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221015129-b48c42193c62
+replace github.com/longhorn/longhorn-engine => github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221020141-5766b66b7785
 
 replace github.com/longhorn/longhorn-spdk-engine => github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261221011659-c006eefa340b
 

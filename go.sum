@@ -8,8 +8,8 @@ github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261221014923-5dada4372b6f h1:s
 github.com/AppMana/forks-go-iscsi-helper v0.0.0-20261221014923-5dada4372b6f/go.mod h1:/0GS/6ypM/zJ2uWce6TsDau+GYCPHQ5vgQ02hvxhDGQ=
 github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb h1:+Z8jaPfX/AcX5xBNzhESQF8VIJjA2gpVMFB9cREUuDg=
 github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb/go.mod h1:fTOB6SNpGEgLaXuUH9JrwGbIx6jJM6E+IJSqUXk6TbE=
-github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221015129-b48c42193c62 h1:fn6fO89kvOFHh4iSp6XxBhNW+7YJ+j8stZ+SH3MkGpI=
-github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221015129-b48c42193c62/go.mod h1:Zd10kKsK6/BXckWh59UkRTIy5ULIbQxdZZ1l423+Q/s=
+github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221020141-5766b66b7785 h1:LN7CLAaHAuwBSiTRpHUGk1QWwRhNhVRImbLqBHlTzdk=
+github.com/AppMana/forks-longhorn-engine v1.13.0-dev-20260712.0.20261221020141-5766b66b7785/go.mod h1:Zd10kKsK6/BXckWh59UkRTIy5ULIbQxdZZ1l423+Q/s=
 github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261221011659-c006eefa340b h1:k/DxgUmyjCFJ5WPw3M8Ym9o6XxnJ1TPqPvTXJfsZqWA=
 github.com/AppMana/forks-longhorn-spdk-engine v1.13.0-dev-20260712.0.20261221011659-c006eefa340b/go.mod h1:ELTd+wflOmOZrhz1EF19eF1m/Y+15OVbSNxizvmu0HU=
 github.com/AppMana/forks-sparse-tools v0.0.0-20261221014818-9f6a42070a1c h1:rtjN6KtQ2bw5HfBhgKV3pC/KS5orzNi0OuW2pFuZUoE=
