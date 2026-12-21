@@ -29,6 +29,22 @@ func (s *SCSITargetService) NewSCSITarget(tid int, driverName, name string) (*ap
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
+	for _, existing := range s.Targets {
+		if existing.TID == tid || tid == 0xffff {
+			maxTID := tid
+			for _, t := range s.Targets {
+				if t.TID > maxTID {
+					maxTID = t.TID
+				}
+			}
+			tid = maxTID + 1
+			if tid == 0xffff {
+				tid++
+			}
+			break
+		}
+	}
+
 	var target = &api.SCSITarget{
 		Name:             name,
 		TID:              tid,
@@ -50,8 +66,11 @@ func (s *SCSITargetService) DeleteTarget(name string, force bool) error {
 
 	for i, t := range s.Targets {
 		if t.Name == name {
-			if !force && len(t.ITNexus) > 0 {
-				return fmt.Errorf("target %s has %d active sessions, use force to remove", name, len(t.ITNexus))
+			t.ITNexusMutex.Lock()
+			active := len(t.ITNexus)
+			t.ITNexusMutex.Unlock()
+			if !force && active > 0 {
+				return fmt.Errorf("target %s has %d active sessions, use force to remove", name, active)
 			}
 			s.Targets = append(s.Targets[:i], s.Targets[i+1:]...)
 			DelTargetLUNMap(name)

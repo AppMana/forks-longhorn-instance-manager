@@ -180,13 +180,11 @@ func InitSCSILUMapEx(config *config.BackendStorage, tgtName string, lun uint64, 
 
 	globalSCSILUMap.mutex.Lock()
 	globalSCSILUMap.AllDevices[config.DeviceID] = lu
-	globalSCSILUMap.mutex.Unlock()
-
 	mappingLUN(LUNMapping{
 		DeviceID:   config.DeviceID,
 		LUN:        lun,
 		TargetName: tgtName,
-	},
-	)
+	})
+	globalSCSILUMap.mutex.Unlock()
 	return nil
 }

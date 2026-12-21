@@ -133,6 +133,7 @@ type ISCSITargetDriver struct {
 	SCSI                   *scsi.SCSITargetService
 	Name                   string
 	iSCSITargets           map[string]*ISCSITarget
+	nextTID                int
 	tsihBitmap             *tsihBitmap
 	isClientConnected      bool
 	enableStats            bool
@@ -174,10 +175,18 @@ func (s *ISCSITargetDriver) ReleaseTSIH(tsih uint16) {
 }
 
 func (s *ISCSITargetDriver) NewTarget(tgtName string, configInfo *config.Config) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if _, ok := s.iSCSITargets[tgtName]; ok {
 		return fmt.Errorf("target name has been existed")
 	}
-	stgt, err := s.SCSI.NewSCSITarget(len(s.iSCSITargets), "iscsi", tgtName)
+	tid := s.nextTID
+	s.nextTID++
+	if tid == 0xffff {
+		tid = s.nextTID
+		s.nextTID++
+	}
+	stgt, err := s.SCSI.NewSCSITarget(tid, "iscsi", tgtName)
 	if err != nil {
 		return err
 	}
@@ -192,7 +201,7 @@ func (s *ISCSITargetDriver) NewTarget(tgtName string, configInfo *config.Config)
 		scsiTPG.TargetPortGroup = append(scsiTPG.TargetPortGroup, &api.SCSITargetPort{RelativeTargetPortID: uint16(tpgtNumber), TargetPortName: targetPortName})
 		for _, portalID := range portalIDArrary {
 			portal := configInfo.ISCSIPortals[portalID]
-			s.AddiSCSIPortal(tgtName, uint16(tpgtNumber), portal.Portal)
+			_ = s.addiSCSIPortalLocked(tgtName, uint16(tpgtNumber), portal.Portal)
 		}
 	}
 	return nil
@@ -226,6 +235,12 @@ func (s *ISCSITargetDriver) RereadTargetLUNMap() {
 }
 
 func (s *ISCSITargetDriver) AddiSCSIPortal(tgtName string, tpgt uint16, portal string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addiSCSIPortalLocked(tgtName, tpgt, portal)
+}
+
+func (s *ISCSITargetDriver) addiSCSIPortalLocked(tgtName string, tpgt uint16, portal string) error {
 	var (
 		ok       bool
 		target   *ISCSITarget
@@ -251,6 +266,8 @@ func (s *ISCSITargetDriver) AddiSCSIPortal(tgtName string, tpgt uint16, portal s
 }
 
 func (s *ISCSITargetDriver) HasPortal(tgtName string, tpgt uint16, portal string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	var (
 		ok       bool
 		target   *ISCSITarget
@@ -620,6 +637,7 @@ func (s *ISCSITargetDriver) iscsiExecText(conn *iscsiConnection) error {
 	keys := util.ParseKVText(cmd.RawData)
 	if st, ok := keys["SendTargets"]; ok {
 		if st == "All" {
+			s.mu.RLock()
 			for name, tgt := range s.iSCSITargets {
 				log.Debugf("iscsi target: %v", name)
 				//log.Debugf("iscsi target portals: %v", tgt.Portals)
@@ -648,6 +666,7 @@ func (s *ISCSITargetDriver) iscsiExecText(conn *iscsiConnection) error {
 					}
 				}
 			}
+			s.mu.RUnlock()
 		}
 	}
 

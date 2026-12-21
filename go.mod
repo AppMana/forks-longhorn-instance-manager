@@ -144,7 +144,7 @@ require (
 	sigs.k8s.io/yaml v1.6.0 // indirect
 )
 
-replace github.com/gostor/gotgt => github.com/AppMana/forks-gotgt v0.2.3-0.20260717221604-ce7ab476dcdb
+replace github.com/gostor/gotgt => github.com/AppMana/forks-gotgt v0.2.3-0.20261221101034-fa432af016c0
 
 replace github.com/longhorn/backupstore => github.com/AppMana/forks-backupstore v0.0.0-20261221014921-78fd1a6dd3af
 

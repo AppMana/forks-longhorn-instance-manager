@@ -3,9 +3,14 @@
 package windows
 
 import (
+	"context"
+	"net"
+	"strconv"
 	"testing"
 
 	"github.com/gostor/gotgt/pkg/scsi"
+	"github.com/longhorn/longhorn-engine/pkg/dataconn"
+	"github.com/longhorn/longhorn-instance-manager/pkg/process"
 )
 
 func TestGetAdvertisedPortalUsesPodIP(t *testing.T) {
@@ -42,5 +47,84 @@ func TestManagerRegistersNullBackingStoreForLUN0(t *testing.T) {
 	lun := scsi.NewLUN0()
 	if lun == nil || lun.Storage == nil {
 		t.Fatal("gotgt synthetic LUN 0 has no null backing store")
+	}
+}
+
+type noopEngineDataServer struct{}
+
+func (noopEngineDataServer) ReadAt(p []byte, _ int64) (int, error)  { return len(p), nil }
+func (noopEngineDataServer) WriteAt(p []byte, _ int64) (int, error) { return len(p), nil }
+func (noopEngineDataServer) UnmapAt(l uint32, _ int64) (int, error) { return int(l), nil }
+func (noopEngineDataServer) PingResponse() error                    { return nil }
+
+func startTestDataEngine(t *testing.T) int32 {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				srv := dataconn.NewServer(c, noopEngineDataServer{})
+				_ = srv.Handle()
+			}(conn)
+		}
+	}()
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	return int32(port) - engineDataPortOffset
+}
+
+func TestManagerDeleteAndCreateDoesNotCollideTargetTID(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr, err := NewManager(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	makeProc := func(name, vol string) *process.Process {
+		return &process.Process{
+			Name:      name,
+			Args:      []string{"controller", vol, "--frontend", "tgt-iscsi", "--size", "1048576"},
+			PortStart: startTestDataEngine(t),
+		}
+	}
+	pA := makeProc("vol-a-e-0", "vol-a")
+	pB := makeProc("vol-b-e-0", "vol-b")
+	pC := makeProc("vol-c-e-0", "vol-c")
+
+	if err := mgr.Started(pA); err != nil {
+		t.Fatalf("Started(pA): %v", err)
+	}
+	if err := mgr.Started(pB); err != nil {
+		t.Fatalf("Started(pB): %v", err)
+	}
+	if err := mgr.Deleted(pA); err != nil {
+		t.Fatalf("Deleted(pA): %v", err)
+	}
+	if err := mgr.Started(pC); err != nil {
+		t.Fatalf("Started(pC): %v", err)
+	}
+	t.Cleanup(func() {
+		_ = mgr.Deleted(pB)
+		_ = mgr.Deleted(pC)
+	})
+
+	targets, err := mgr.driver.SCSI.GetTargetList()
+	if err != nil {
+		t.Fatalf("GetTargetList: %v", err)
+	}
+	seenTIDs := map[int]string{}
+	for _, tgt := range targets {
+		if prev, dup := seenTIDs[tgt.TID]; dup {
+			t.Fatalf("duplicate TID %d shared by %s and %s", tgt.TID, prev, tgt.Name)
+		}
+		seenTIDs[tgt.TID] = tgt.Name
 	}
 }

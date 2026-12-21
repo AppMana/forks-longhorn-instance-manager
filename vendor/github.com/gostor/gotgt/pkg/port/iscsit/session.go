@@ -312,7 +312,9 @@ func (s *ISCSITargetDriver) LookupISCSISession(tgtName string, iniName string, i
 		sess *ISCSISession
 		ok   bool
 	)
+	s.mu.RLock()
 	tgt, ok = s.iSCSITargets[tgtName]
+	s.mu.RUnlock()
 	if !ok {
 		return nil
 	}
@@ -381,12 +383,14 @@ func (s *ISCSITargetDriver) BindISCSISession(conn *iscsiConnection) error {
 	if conn.loginParam.sessionType == SESSION_DISCOVERY {
 		conn.tid = 0xffff
 	} else {
+		s.mu.RLock()
 		for _, t := range s.iSCSITargets {
 			if t.SCSITarget.Name == conn.loginParam.target {
 				target = t
 				break
 			}
 		}
+		s.mu.RUnlock()
 		if target == nil {
 			return fmt.Errorf("No target found with name(%s)", conn.loginParam.target)
 		}
@@ -481,12 +485,14 @@ func (s *ISCSITargetDriver) NewISCSISession(conn *iscsiConnection) (*ISCSISessio
 		tsih   uint16
 	)
 
+	s.mu.RLock()
 	for _, t := range s.iSCSITargets {
 		if t.TID == conn.tid {
 			target = t
 			break
 		}
 	}
+	s.mu.RUnlock()
 	if target == nil && conn.tid != 0xffff {
 		return nil, fmt.Errorf("No target found with tid(%d)", conn.tid)
 	}
