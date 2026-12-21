@@ -480,11 +480,9 @@ func SBCReadWrite(host int, cmd *api.SCSICommand) api.SAMStat {
 	err, key, asc = bsPerformCommand(dev.Storage, cmd)
 	if err != nil {
 		log.Errorf("Error from backend: %v", err)
-		BuildSenseData(cmd, key, asc)
-		return api.SAMStatBusy
-	} else {
-		return api.SAMStatGood
+		goto sense
 	}
+	return api.SAMStatGood
 
 sense:
 	BuildSenseData(cmd, key, asc)

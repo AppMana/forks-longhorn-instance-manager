@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/gostor/gotgt/pkg/api"
 	"github.com/gostor/gotgt/pkg/scsi"
 	"github.com/longhorn/longhorn-engine/pkg/dataconn"
 	"github.com/longhorn/longhorn-instance-manager/pkg/process"
@@ -126,5 +127,69 @@ func TestManagerDeleteAndCreateDoesNotCollideTargetTID(t *testing.T) {
 			t.Fatalf("duplicate TID %d shared by %s and %s", tgt.TID, prev, tgt.Name)
 		}
 		seenTIDs[tgt.TID] = tgt.Name
+	}
+}
+
+func TestManagerClosedBackendReadWriteReturnsCheckConditionNotBusy(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr, err := NewManager(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	p := &process.Process{
+		Name:      "vol-faulted-e-0",
+		Args:      []string{"controller", "vol-faulted", "--frontend", "tgt-iscsi", "--size", "1048576"},
+		PortStart: startTestDataEngine(t),
+	}
+	if err := mgr.Started(p); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+	t.Cleanup(func() { _ = mgr.Deleted(p) })
+
+	// Close the underlying engine backend to simulate all replicas faulting / engine unavailable.
+	mgr.targets[p.Name].backend.Close()
+
+	targets, err := mgr.driver.SCSI.GetTargetList()
+	if err != nil || len(targets) != 1 {
+		t.Fatalf("GetTargetList = %v, %v", targets, err)
+	}
+	tid := targets[0].TID
+
+	for _, tc := range []struct {
+		name string
+		cmd  *api.SCSICommand
+	}{
+		{
+			name: "READ_10",
+			cmd: &api.SCSICommand{
+				OpCode:       byte(api.READ_10),
+				Direction:    api.SCSIDataRead,
+				SCB:          []byte{byte(api.READ_10), 0, 0, 0, 0, 0, 0, 0, 1, 0},
+				InSDBBuffer:  &api.SCSIDataBuffer{Length: 512, Buffer: make([]byte, 512)},
+				OutSDBBuffer: &api.SCSIDataBuffer{},
+				SenseBuffer:  &api.SenseBuffer{},
+			},
+		},
+		{
+			name: "WRITE_10",
+			cmd: &api.SCSICommand{
+				OpCode:       byte(api.WRITE_10),
+				Direction:    api.SCSIDataWrite,
+				SCB:          []byte{byte(api.WRITE_10), 0, 0, 0, 0, 0, 0, 0, 1, 0},
+				OutSDBBuffer: &api.SCSIDataBuffer{Length: 512, Buffer: make([]byte, 512)},
+				SenseBuffer:  &api.SenseBuffer{},
+			},
+		},
+	} {
+		if err := mgr.driver.SCSI.AddCommandQueue(tid, tc.cmd); err != nil {
+			t.Fatalf("%s AddCommandQueue: %v", tc.name, err)
+		}
+		if tc.cmd.Result != api.SAMStatCheckCondition.Stat {
+			t.Fatalf("%s Result = 0x%02x, want SAM_STAT_CHECK_CONDITION (0x%02x), never SAM_STAT_BUSY (0x08) or GOOD (0x00)", tc.name, tc.cmd.Result, api.SAMStatCheckCondition.Stat)
+		}
+		if tc.cmd.SenseBuffer == nil || len(tc.cmd.SenseBuffer.Buffer) < 3 || (tc.cmd.SenseBuffer.Buffer[2]&0x0f) != scsi.MEDIUM_ERROR {
+			t.Fatalf("%s SenseBuffer = %+v, want MEDIUM_ERROR sense key", tc.name, tc.cmd.SenseBuffer)
+		}
 	}
 }

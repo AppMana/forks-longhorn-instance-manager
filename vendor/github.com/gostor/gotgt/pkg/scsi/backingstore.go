@@ -73,7 +73,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 		if err != nil {
 			key = MEDIUM_ERROR
 			asc = ASC_READ_ERROR
-			break
+			goto sense
 		}
 		copy(cmd.InSDBBuffer.Buffer, tmpbuf)
 		if cmd.OutSDBBuffer != nil {
@@ -92,7 +92,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 		if err = bs.DataSync(int64(offset), tl); err != nil {
 			key = MEDIUM_ERROR
 			asc = ASC_READ_ERROR
-			break
+			goto sense
 		}
 		break
 	case api.WRITE_VERIFY, api.WRITE_VERIFY_12, api.WRITE_VERIFY_16:
@@ -118,7 +118,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 				if err != nil && err != io.EOF {
 					key = MEDIUM_ERROR
 					asc = ASC_READ_ERROR
-					break
+					goto sense
 				}
 				err = nil
 			} else {
@@ -126,7 +126,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 				if err != nil && err != io.EOF {
 					key = MEDIUM_ERROR
 					asc = ASC_READ_ERROR
-					break
+					goto sense
 				}
 				length = len(rbuf)
 				copy(cmd.InSDBBuffer.Buffer, rbuf)
@@ -136,7 +136,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 			if err != nil && err != io.EOF {
 				key = MEDIUM_ERROR
 				asc = ASC_READ_ERROR
-				break
+				goto sense
 			}
 			length = len(rbuf)
 			copy(cmd.InSDBBuffer.Buffer, rbuf)
@@ -162,6 +162,7 @@ func bsPerformCommand(bs api.BackingStore, cmd *api.SCSICommand) (err error, key
 		if err != nil {
 			key = MEDIUM_ERROR
 			asc = ASC_READ_ERROR
+			goto sense
 		}
 	case api.VERIFY_10, api.VERIFY_12, api.VERIFY_16:
 		// For stupid client which does not set WRITE flag
