@@ -75,9 +75,12 @@ RUN export REPO_OVERRIDE="" && \
     bash /usr/src/dep-versions/scripts/build-tgt.sh "${REPO_OVERRIDE}" "${COMMIT_ID_OVERRIDE}"
 
 # Build spdk
-RUN export REPO_OVERRIDE="" && \
+RUN printf 'pip-tools<7.6\n' >/etc/pip-constraints.txt && \
+    export PIP_CONSTRAINT=/etc/pip-constraints.txt && \
+    export REPO_OVERRIDE="" && \
     export COMMIT_ID_OVERRIDE="" && \
-    bash /usr/src/dep-versions/scripts/build-spdk.sh "${REPO_OVERRIDE}" "${COMMIT_ID_OVERRIDE}" "${ARCH}"
+    bash /usr/src/dep-versions/scripts/build-spdk.sh "${REPO_OVERRIDE}" "${COMMIT_ID_OVERRIDE}" "${ARCH}" && \
+    rm -f /etc/pip-constraints.txt
 
 # Build libjson-c-devel
 RUN export REPO_OVERRIDE="" && \
@@ -124,9 +127,11 @@ COPY --from=cbuilder /usr/src/spdk/include /usr/src/spdk/include
 # also pulls in a full build toolchain and -devel headers/static-libs needed 
 # only to build SPDK from source. The SPDK/TGT/liblonghorn binaries are already 
 # prebuilt in the cbuilder stage, so strip all of this build tooling before it ships.
-RUN for i in {1..10}; do \
-        bash /usr/src/spdk/scripts/pkgdep.sh && break || sleep 1; \
+RUN printf 'pip-tools<7.6\n' >/etc/pip-constraints.txt && \
+    for i in {1..10}; do \
+        PIP_CONSTRAINT=/etc/pip-constraints.txt bash /usr/src/spdk/scripts/pkgdep.sh && break || sleep 1; \
     done && \
+    rm -f /etc/pip-constraints.txt && \
     /var/spdk/dependencies/pip/bin/python -m pip uninstall -y pip && \
     devel_pkgs=$(rpm -qa --qf '%{NAME}\n' | grep -E -- '-devel$' || true) && \
     zypper -n remove --clean-deps -y $devel_pkgs \
