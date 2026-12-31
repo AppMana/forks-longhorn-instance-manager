@@ -20,6 +20,9 @@ type Wire struct {
 }
 
 func NewWire(conn net.Conn) *Wire {
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
 	return &Wire{
 		conn:        conn,
 		writer:      bufio.NewWriterSize(conn, writeBufferSize),

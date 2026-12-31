@@ -321,6 +321,11 @@ func (s *ISCSITargetDriver) RunListener(l net.Listener) error {
 			log.Error(err)
 			continue
 		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetReadBuffer(1 << 20)
+			_ = tc.SetWriteBuffer(1 << 20)
+		}
 
 		remoteIP := strings.Split(conn.RemoteAddr().String(), ":")[0]
 
@@ -592,11 +597,19 @@ func (s *ISCSITargetDriver) iscsiExecLogin(conn *iscsiConnection) error {
 	if conn.loginParam.tgtNSG == FullFeaturePhase &&
 		conn.loginParam.tgtTrans {
 		conn.state = CONN_STATE_LOGIN_FULL
+		if negotiatedMaxBurst := conn.loginParam.sessionParam[ISCSI_PARAM_MAX_BURST].Value; negotiatedMaxBurst > 0 {
+			conn.maxBurstLength = uint32(negotiatedMaxBurst)
+		}
 		// Update maxRecvDataSegmentLength from the negotiated MaxXmitDataSegmentLength
 		// (which comes from the initiator's MaxRecvDataSegmentLength)
 		if negotiatedMaxXmit := conn.loginParam.sessionParam[ISCSI_PARAM_MAX_XMIT_DLENGTH].Value; negotiatedMaxXmit > 0 {
 			conn.maxRecvDataSegmentLength = uint32(negotiatedMaxXmit)
+		}
+		if conn.maxRecvDataSegmentLength > 0 {
 			conn.maxSeqCount = conn.maxBurstLength / conn.maxRecvDataSegmentLength
+		}
+		if conn.maxSeqCount == 0 {
+			conn.maxSeqCount = 1
 		}
 	} else {
 		conn.state = CONN_STATE_LOGIN
@@ -898,8 +911,10 @@ SendRemainingData:
 		s.handler(DATAIN, conn)
 	case CONN_STATE_SECURITY_FULL, CONN_STATE_LOGIN_FULL:
 		if conn.session.SessionType == SESSION_NORMAL {
-			conn.state = CONN_STATE_KERNEL
 			conn.state = CONN_STATE_SCSI
+			conn.rxIOState = IOSTATE_RX_BHS
+			go s.scsiFullFeatureLoop(conn)
+			return
 		} else {
 			conn.state = CONN_STATE_FULL
 		}
@@ -1213,31 +1228,23 @@ func (s *ISCSITargetDriver) SendAsyncMessage(conn *iscsiConnection, eventType by
 		return fmt.Errorf("connection not ready for async message")
 	}
 
-	conn.statSN += 1
-	conn.resp = &ISCSICommand{
+	rawData := data
+	if len(rawData) == 0 && (param1 != 0 || param2 != 0) {
+		rawData = make([]byte, 8)
+		copy(rawData[0:4], util.MarshalUint32(param1))
+		copy(rawData[4:8], util.MarshalUint32(param2))
+	}
+
+	resp := &ISCSICommand{
 		OpCode:     OpAsync,
 		SCSIOpCode: eventType,
 		Final:      true,
 		LUN:        lun,
-		StatSN:     conn.statSN,
-		ExpCmdSN:   conn.expCmdSN,
-		RawData:    data,
-	}
-	if conn.session != nil {
-		conn.resp.MaxCmdSN = conn.session.ExpCmdSN + conn.session.MaxQueueCommand
-	}
-
-	// Parameter1 and Parameter2 are encoded in RawData or could be stored in ISCSICommand
-	// For simplicity, we encode them at the start of RawData if not already present
-	if len(data) == 0 && (param1 != 0 || param2 != 0) {
-		conn.resp.RawData = make([]byte, 8)
-		copy(conn.resp.RawData[0:4], util.MarshalUint32(param1))
-		copy(conn.resp.RawData[4:8], util.MarshalUint32(param2))
+		RawData:    rawData,
 	}
 
 	log.Debugf("Sending Async message type=%d to initiator", eventType)
-	s.handler(DATAOUT, conn)
-	return nil
+	return s.writeFullFeatureResponse(conn, resp)
 }
 
 // SendSCSIAsyncEvent sends a SCSI asynchronous event (e.g., LUN reset, storage change)
@@ -1262,20 +1269,25 @@ func (s *ISCSITargetDriver) Stats() scsi.Stats {
 }
 
 func (s *ISCSITargetDriver) UpdateStats(conn *iscsiConnection) {
+	s.updateStatsForResp(conn.resp)
+}
+
+func (s *ISCSITargetDriver) updateStatsForResp(resp *ISCSICommand) {
+	if resp == nil {
+		return
+	}
 	s.mu.Lock()
 	s.TargetStats.IsClientConnected = s.isClientConnected
-	switch api.SCSICommandType(conn.resp.SCSIOpCode) {
+	switch api.SCSICommandType(resp.SCSIOpCode) {
 	case api.READ_6, api.READ_10, api.READ_12, api.READ_16:
 		s.TargetStats.ReadIOPS += 1
-		s.TargetStats.TotalReadTime += int64(time.Since(conn.resp.StartTime))
-		s.TargetStats.TotalReadBlockCount += int64(conn.resp.ExpectedDataLen)
-		break
+		s.TargetStats.TotalReadTime += int64(time.Since(resp.StartTime))
+		s.TargetStats.TotalReadBlockCount += int64(resp.ExpectedDataLen)
 	case api.WRITE_6, api.WRITE_10, api.WRITE_12, api.WRITE_16:
 		s.TargetStats.WriteIOPS += 1
-		s.TargetStats.TotalWriteTime += int64(time.Since(conn.resp.StartTime))
-		s.TargetStats.TotalWriteBlockCount += int64(conn.resp.ExpectedDataLen)
-		break
+		s.TargetStats.TotalWriteTime += int64(time.Since(resp.StartTime))
+		s.TargetStats.TotalWriteBlockCount += int64(resp.ExpectedDataLen)
 	}
-	s.TargetStats.SCSIIOCount[(int)(conn.resp.SCSIOpCode)] += 1
+	s.TargetStats.SCSIIOCount[(int)(resp.SCSIOpCode)] += 1
 	s.mu.Unlock()
 }

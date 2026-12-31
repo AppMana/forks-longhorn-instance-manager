@@ -86,14 +86,21 @@ func (bs *RemBackingStore) Size(dev *api.SCSILu) uint64 {
 
 func (bs *RemBackingStore) Read(offset, tl int64) ([]byte, error) {
 	tmpbuf := make([]byte, tl)
-	length, err := bs.RemBs.ReadAt(tmpbuf, offset)
-	if err != nil {
+	if _, err := bs.ReadAt(tmpbuf, offset); err != nil {
 		return nil, err
 	}
-	if length != len(tmpbuf) {
-		return nil, fmt.Errorf("Incomplete read expected:%d actual:%d", tl, length)
-	}
 	return tmpbuf, nil
+}
+
+func (bs *RemBackingStore) ReadAt(buf []byte, offset int64) (int, error) {
+	length, err := bs.RemBs.ReadAt(buf, offset)
+	if err != nil {
+		return length, err
+	}
+	if length != len(buf) {
+		return length, fmt.Errorf("Incomplete read expected:%d actual:%d", len(buf), length)
+	}
+	return length, nil
 }
 
 func (bs *RemBackingStore) Write(wbuf []byte, offset int64) error {

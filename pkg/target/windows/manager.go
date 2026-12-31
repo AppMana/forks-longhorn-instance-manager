@@ -261,13 +261,25 @@ func (s *switchableBackingStore) Unmap(offset, length int64) (int, error) {
 
 func (b *engineBackend) Close() { b.client.Close() }
 
+const engineDataConnections = 4
+
 func dialEngine(port int32) (*engineBackend, error) {
 	address := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(port)))
-	conn, err := net.DialTimeout("tcp", address, 5*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("connect replacement engine data endpoint %s: %w", address, err)
+	conns := make([]net.Conn, 0, engineDataConnections)
+	for i := 0; i < engineDataConnections; i++ {
+		conn, err := net.DialTimeout("tcp", address, 5*time.Second)
+		if err != nil {
+			for _, existing := range conns {
+				_ = existing.Close()
+			}
+			return nil, fmt.Errorf("connect replacement engine data endpoint %s: %w", address, err)
+		}
+		if tc, ok := conn.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+		}
+		conns = append(conns, conn)
 	}
-	client := dataconn.NewClient([]net.Conn{conn}, engineutil.NewSharedTimeouts(8*time.Second, 16*time.Second))
+	client := dataconn.NewClient(conns, engineutil.NewSharedTimeouts(8*time.Second, 16*time.Second))
 	if err := client.Ping(); err != nil {
 		client.Close()
 		return nil, fmt.Errorf("probe replacement engine data endpoint %s: %w", address, err)

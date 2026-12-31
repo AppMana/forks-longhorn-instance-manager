@@ -29,9 +29,9 @@ var (
 		{Key: "DataDigest", Value: "None"},
 		{Key: "ImmediateData", Value: "Yes"},
 		{Key: "InitialR2T", Value: "Yes"},
-		{Key: "MaxBurstLength", Value: "262144"},
-		{Key: "FirstBurstLength", Value: "65536"},
-		{Key: "MaxRecvDataSegmentLength", Value: "65536"},
+		{Key: "MaxBurstLength", Value: "1048576"},
+		{Key: "FirstBurstLength", Value: "1048576"},
+		{Key: "MaxRecvDataSegmentLength", Value: "1048576"},
 		{Key: "DefaultTime2Wait", Value: "2"},
 		{Key: "DefaultTime2Retain", Value: "0"},
 		{Key: "MaxOutstandingR2T", Value: "1"},
@@ -170,6 +170,10 @@ func (conn *iscsiConnection) processLoginData() ([]util.KeyValue, error) {
 					negoKV = append(negoKV, util.KeyValue{Key: key, Value: defSessKey.inConv(defSessKey.def)})
 				} else {
 					if (uintVal >= defSessKey.min) && (uintVal <= defSessKey.max) {
+						if (key == "FirstBurstLength" || key == "MaxBurstLength") && uintVal > defSessKey.def {
+							uintVal = defSessKey.def
+							kvChanges++
+						}
 						conn.loginParam.sessionParam[defSessKey.idx].Value = uintVal
 						negoKV = append(negoKV, util.KeyValue{Key: key, Value: defSessKey.inConv(uintVal)})
 					} else {
@@ -182,6 +186,16 @@ func (conn *iscsiConnection) processLoginData() ([]util.KeyValue, error) {
 		} else {
 			//Unknown Key, reject it
 			return negoKV, fmt.Errorf("Unknowen Nego KV [%s:%s]", key, val)
+		}
+	}
+
+	maxBurst := conn.loginParam.sessionParam[ISCSI_PARAM_MAX_BURST].Value
+	if maxBurst > 0 && conn.loginParam.sessionParam[ISCSI_PARAM_FIRST_BURST].Value > maxBurst {
+		conn.loginParam.sessionParam[ISCSI_PARAM_FIRST_BURST].Value = maxBurst
+		for i := range negoKV {
+			if negoKV[i].Key == "FirstBurstLength" {
+				negoKV[i].Value = numberKeyInConv(maxBurst)
+			}
 		}
 	}
 

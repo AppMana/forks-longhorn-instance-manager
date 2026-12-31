@@ -142,8 +142,8 @@ const (
 )
 
 const (
-	MaxBurstLength           uint32 = 262144
-	MaxRecvDataSegmentLength uint32 = 65536
+	MaxBurstLength           uint32 = 1048576
+	MaxRecvDataSegmentLength uint32 = 1048576
 )
 
 var opCodeMap = map[OpCode]string{

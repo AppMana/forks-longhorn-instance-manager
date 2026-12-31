@@ -62,6 +62,7 @@ type iscsiConnection struct {
 	txIOState int
 	refcount  int
 	conn      net.Conn
+	reader    *bufio.Reader
 	writer    *bufio.Writer
 
 	rxBuffer []byte
@@ -89,6 +90,7 @@ type iscsiConnection struct {
 	txTask *iscsiTask
 
 	readLock    *sync.RWMutex
+	txMu        sync.Mutex
 	cleanupOnce sync.Once
 }
 
@@ -120,6 +122,9 @@ func (c *iscsiConnection) init() {
 	c.state = CONN_STATE_FREE
 	c.refcount = 1
 	c.readLock = new(sync.RWMutex)
+	if c.conn != nil {
+		c.reader = bufio.NewReaderSize(c.conn, 256*1024)
+	}
 	c.writer = bufio.NewWriterSize(c.conn, 256*1024)
 	c.loginParam.sessionParam = []ISCSISessionParam{}
 	c.loginParam.tgtCSG = LoginOperationalNegotiation
@@ -132,7 +137,11 @@ func (c *iscsiConnection) init() {
 }
 
 func (c *iscsiConnection) readData(buf []byte) (int, error) {
-	length, err := io.ReadFull(c.conn, buf)
+	var r io.Reader = c.conn
+	if c.reader != nil {
+		r = c.reader
+	}
+	length, err := io.ReadFull(r, buf)
 	if err != nil {
 		return -1, err
 	}
@@ -155,6 +164,10 @@ func (c *iscsiConnection) close() {
 func (conn *iscsiConnection) ReInstatement(newConn *iscsiConnection) {
 	conn.close()
 	conn.conn = newConn.conn
+	if newConn.conn != nil {
+		conn.reader = bufio.NewReaderSize(newConn.conn, 256*1024)
+		conn.writer = bufio.NewWriterSize(newConn.conn, 256*1024)
+	}
 }
 
 func (conn *iscsiConnection) buildRespPackage(oc OpCode, task *iscsiTask) error {
@@ -247,6 +260,7 @@ func (conn *iscsiConnection) buildRespPackage(oc OpCode, task *iscsiTask) error 
 			conn.resp.RawData = util.MarshalKVText(negoKeys)
 		}
 		conn.txTask = nil
+		conn.statSN = conn.resp.StatSN + 1
 	}
 
 	return nil

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gostor/gotgt/pkg/api"
@@ -191,5 +192,40 @@ func TestManagerClosedBackendReadWriteReturnsCheckConditionNotBusy(t *testing.T)
 		if tc.cmd.SenseBuffer == nil || len(tc.cmd.SenseBuffer.Buffer) < 3 || (tc.cmd.SenseBuffer.Buffer[2]&0x0f) != scsi.MEDIUM_ERROR {
 			t.Fatalf("%s SenseBuffer = %+v, want MEDIUM_ERROR sense key", tc.name, tc.cmd.SenseBuffer)
 		}
+	}
+}
+
+func TestDialEngineOpensMultipleDataConnections(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	var accepted atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			go func(c net.Conn) {
+				srv := dataconn.NewServer(c, noopEngineDataServer{})
+				_ = srv.Handle()
+			}(conn)
+		}
+	}()
+
+	_, portStr, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(portStr)
+	backend, err := dialEngine(int32(port))
+	if err != nil {
+		t.Fatalf("dialEngine: %v", err)
+	}
+	defer backend.Close()
+
+	if got := int(accepted.Load()); got != engineDataConnections {
+		t.Fatalf("dialEngine opened %d connections, want %d", got, engineDataConnections)
 	}
 }
