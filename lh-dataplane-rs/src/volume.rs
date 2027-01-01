@@ -105,6 +105,28 @@ pub struct DataPlaneRegistry {
     replica_dirs_by_port: Mutex<HashMap<u16, String>>,
 }
 
+fn engine_port_key(addr: &str) -> String {
+    let trimmed = addr.trim();
+    if let Some((_, port_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return port.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn engine_addrs_match(a: &str, b: &str) -> bool {
+    let ta = a.trim();
+    let tb = b.trim();
+    if ta == tb {
+        return true;
+    }
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    engine_port_key(ta) == engine_port_key(tb)
+}
+
 impl DataPlaneRegistry {
     pub fn new(adapter: Option<Arc<LhStorAdapter>>) -> Self {
         Self {
@@ -119,6 +141,38 @@ impl DataPlaneRegistry {
             .lock()
             .unwrap()
             .insert(port, replica_dir.to_string());
+
+        let mut vols = self.volumes.lock().unwrap();
+        for entry in vols.values_mut() {
+            if entry.active_engine_addr.is_empty() || entry.size_bytes == 0 {
+                continue;
+            }
+            let key = engine_port_key(&entry.active_engine_addr);
+            let matches_port = entry
+                .pending_leases
+                .get(&key)
+                .map(|s| s.replica_dir.is_empty() && s.local_replica_port == Some(port))
+                .unwrap_or(false);
+            if matches_port {
+                if let Some(mut pending) = entry.pending_leases.remove(&key) {
+                    pending.replica_dir = replica_dir.to_string();
+                    let fallback = match &*entry.backend.read().unwrap() {
+                        BackendState::EngineProxy { engine } => Some(Arc::clone(engine)),
+                        BackendState::DirectLease {
+                            fallback_engine, ..
+                        } => fallback_engine.clone(),
+                        _ => None,
+                    };
+                    if let Err(e) = self.activate_lease_locked(entry, pending.clone(), fallback) {
+                        eprintln!(
+                            "WARN: deferred lease activation for {} on replica port {} failed: {}",
+                            entry.volume_name, port, e
+                        );
+                        entry.pending_leases.insert(key, pending);
+                    }
+                }
+            }
+        }
     }
 
     pub fn unregister_replica(&self, port: u16) {
@@ -162,32 +216,42 @@ impl DataPlaneRegistry {
         size_bytes: u64,
         engine_addr: &str,
     ) -> io::Result<()> {
-        let pool = DataConnPool::connect(engine_addr, ENGINE_CONNS)?;
+        let pool = Arc::new(DataConnPool::connect(engine_addr, ENGINE_CONNS)?);
         let mut vols = self.volumes.lock().unwrap();
-        if let Some(existing) = vols.get_mut(volume_name) {
-            existing.size_bytes = size_bytes;
-            if existing.active_engine_addr.is_empty() {
-                existing.active_engine_addr = engine_addr.to_string();
-                *existing.backend.write().unwrap() = BackendState::EngineProxy {
-                    engine: Arc::new(pool),
-                };
-            }
-            return Ok(());
-        }
-
-        let mut entry = VolumeEntry {
+        let entry = vols.entry(volume_name.to_string()).or_insert_with(|| VolumeEntry {
             volume_name: volume_name.to_string(),
             size_bytes,
-            active_engine_addr: engine_addr.to_string(),
+            active_engine_addr: String::new(),
             pending_leases: HashMap::new(),
             active_lease_spec: None,
-            backend: Arc::new(RwLock::new(BackendState::EngineProxy {
-                engine: Arc::new(pool),
-            })),
+            backend: Arc::new(RwLock::new(BackendState::Disconnected)),
             disk: None,
-        };
-        let _ = &mut entry;
-        vols.insert(volume_name.to_string(), entry);
+        });
+        entry.size_bytes = size_bytes;
+        if entry.active_engine_addr.is_empty() {
+            entry.active_engine_addr = engine_addr.to_string();
+            *entry.backend.write().unwrap() = BackendState::EngineProxy {
+                engine: Arc::clone(&pool),
+            };
+        }
+
+        let key = engine_port_key(&entry.active_engine_addr);
+        if let Some(mut pending) = entry.pending_leases.remove(&key) {
+            if pending.replica_dir.is_empty() {
+                if let Ok(dir) = self.resolve_replica_dir(&pending) {
+                    pending.replica_dir = dir;
+                }
+            }
+            if pending.replica_dir.is_empty() {
+                entry.pending_leases.insert(key, pending);
+            } else if let Err(e) = self.activate_lease_locked(entry, pending.clone(), Some(pool)) {
+                eprintln!(
+                    "WARN: deferred lease activation for {} on register_volume failed: {}",
+                    volume_name, e
+                );
+                entry.pending_leases.insert(key, pending);
+            }
+        }
         Ok(())
     }
 
@@ -268,8 +332,19 @@ impl DataPlaneRegistry {
         }
 
         entry.active_engine_addr = new_engine_addr.to_string();
-        if let Some(pending) = entry.pending_leases.remove(new_engine_addr) {
-            let _ = self.activate_lease_locked(entry, pending, Some(new_pool));
+        let key = engine_port_key(new_engine_addr);
+        if let Some(mut pending) = entry.pending_leases.remove(&key) {
+            if pending.replica_dir.is_empty() {
+                if let Ok(dir) = self.resolve_replica_dir(&pending) {
+                    pending.replica_dir = dir;
+                }
+            }
+            if !pending.replica_dir.is_empty() {
+                let _ = self.activate_lease_locked(entry, pending, Some(new_pool));
+            } else {
+                entry.pending_leases.insert(key, pending);
+                *entry.backend.write().unwrap() = BackendState::EngineProxy { engine: new_pool };
+            }
         } else {
             *entry.backend.write().unwrap() = BackendState::EngineProxy { engine: new_pool };
         }
@@ -290,20 +365,28 @@ impl DataPlaneRegistry {
 
     pub fn grant_lease(&self, volume_name: &str, mut spec: LeaseSpec) -> io::Result<bool> {
         if spec.replica_dir.is_empty() {
-            spec.replica_dir = self.resolve_replica_dir(&spec)?;
+            if let Ok(dir) = self.resolve_replica_dir(&spec) {
+                spec.replica_dir = dir;
+            }
         }
         let mut vols = self.volumes.lock().unwrap();
-        let entry = vols.get_mut(volume_name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("volume {} is not registered", volume_name),
-            )
-        })?;
+        let entry = vols.entry(volume_name.to_string()).or_insert_with(|| VolumeEntry {
+            volume_name: volume_name.to_string(),
+            size_bytes: 0,
+            active_engine_addr: String::new(),
+            pending_leases: HashMap::new(),
+            active_lease_spec: None,
+            backend: Arc::new(RwLock::new(BackendState::Disconnected)),
+            disk: None,
+        });
 
-        if !entry.active_engine_addr.is_empty() && entry.active_engine_addr != spec.engine_addr {
-            entry
-                .pending_leases
-                .insert(spec.engine_addr.clone(), spec);
+        let key = engine_port_key(&spec.engine_addr);
+        if entry.active_engine_addr.is_empty()
+            || entry.size_bytes == 0
+            || !engine_addrs_match(&entry.active_engine_addr, &spec.engine_addr)
+            || spec.replica_dir.is_empty()
+        {
+            entry.pending_leases.insert(key, spec);
             return Ok(false);
         }
 
@@ -312,7 +395,7 @@ impl DataPlaneRegistry {
             BackendState::DirectLease {
                 fallback_engine, ..
             } => fallback_engine.clone(),
-            _ => DataConnPool::connect(&spec.engine_addr, ENGINE_CONNS)
+            _ => DataConnPool::connect(&entry.active_engine_addr, ENGINE_CONNS)
                 .ok()
                 .map(Arc::new),
         };
@@ -325,8 +408,8 @@ impl DataPlaneRegistry {
         let Some(entry) = vols.get_mut(volume_name) else {
             return Ok(0);
         };
-        if !engine_addr.is_empty() && entry.active_engine_addr != engine_addr {
-            entry.pending_leases.remove(engine_addr);
+        if !engine_addr.is_empty() && !engine_addrs_match(&entry.active_engine_addr, engine_addr) {
+            entry.pending_leases.remove(&engine_port_key(engine_addr));
             return Ok(0);
         }
         let fallback = match &*entry.backend.read().unwrap() {

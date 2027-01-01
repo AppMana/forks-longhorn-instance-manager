@@ -337,11 +337,9 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
-    #[test]
-    fn test_ipc_lifecycle_and_lease_revocation() {
-        // Spin up a tiny mock dataconn server so RegisterVolume + GrantLease + RevokeLease run end-to-end
+    fn spawn_mock_dataconn_server() -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let engine_addr = listener.local_addr().unwrap().to_string();
+        let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
             for s in listener.incoming().flatten() {
                 thread::spawn(move || {
@@ -366,6 +364,12 @@ mod tests {
                 });
             }
         });
+        port
+    }
+
+    #[test]
+    fn test_ipc_lifecycle_and_lease_revocation() {
+        let engine_addr = format!("127.0.0.1:{}", spawn_mock_dataconn_server());
 
         let dir = std::env::temp_dir().join(format!("lhstor-ipc-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -430,6 +434,91 @@ mod tests {
         );
         assert!(r3.ok);
         assert_eq!(r3.revision_delta, Some(0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_out_of_order_grant_lease_and_node_ip_port_matching() {
+        let port = spawn_mock_dataconn_server();
+        let loopback_addr = format!("127.0.0.1:{}", port);
+        let node_ip_addr = format!("10.2.0.3:{}", port);
+
+        let dir = std::env::temp_dir().join(format!("lhstor-ooo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let head = dir.join("volume-head-000.img");
+        std::fs::File::create(&head)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+
+        let reg = Arc::new(DataPlaneRegistry::new(None));
+
+        // 1. GrantLease arrives FIRST from longhorn-engine using node IP (10.2.0.3:<port>)
+        // BEFORE RegisterReplica or RegisterVolume!
+        let g1 = dispatch_request(
+            &reg,
+            ControlRequest::GrantLease {
+                volume_name: "pvc-ooo".into(),
+                lease: LeaseSpec {
+                    engine_addr: node_ip_addr.clone(),
+                    replica_dir: String::new(),
+                    local_replica_port: Some(10088),
+                    head_name: "volume-head-000.img".into(),
+                    has_parent_or_backing: false,
+                    remote_write_addrs: vec![],
+                },
+            },
+        );
+        assert!(g1.ok);
+        assert_eq!(g1.lease_activated, Some(false));
+
+        // 2. RegisterVolume arrives SECOND from instance-manager using 127.0.0.1:<port>
+        let rv = dispatch_request(
+            &reg,
+            ControlRequest::RegisterVolume {
+                volume_name: "pvc-ooo".into(),
+                size_bytes: 16 * 1024 * 1024,
+                engine_addr: loopback_addr,
+            },
+        );
+        assert!(rv.ok);
+
+        // 3. RegisterReplica arrives THIRD -> MUST automatically activate DirectLease!
+        let rr = dispatch_request(
+            &reg,
+            ControlRequest::RegisterReplica {
+                port: 10088,
+                replica_dir: dir.to_string_lossy().to_string(),
+            },
+        );
+        assert!(rr.ok);
+
+        let st = dispatch_request(
+            &reg,
+            ControlRequest::QueryStats {
+                volume_name: Some("pvc-ooo".into()),
+            },
+        );
+        assert_eq!(st.stats.unwrap()[0].mode, "direct_lease_1rep");
+
+        // 4. RevokeLease using node_ip_addr MUST match and revoke cleanly!
+        let rev = dispatch_request(
+            &reg,
+            ControlRequest::RevokeLease {
+                volume_name: "pvc-ooo".into(),
+                engine_addr: node_ip_addr,
+            },
+        );
+        assert!(rev.ok);
+        let st2 = dispatch_request(
+            &reg,
+            ControlRequest::QueryStats {
+                volume_name: Some("pvc-ooo".into()),
+            },
+        );
+        assert_eq!(st2.stats.unwrap()[0].mode, "engine_proxy");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
