@@ -1,6 +1,9 @@
 ARG WINDOWS_BASE_TAG=ltsc2022
 FROM mcr.microsoft.com/windows/servercore:${WINDOWS_BASE_TAG}
-# The binary is compiled by the native Windows job. The image itself is built
+# The binaries are compiled by the CI jobs. The image itself is built
 # on the Windows Server runner whose kernel matches WINDOWS_BASE_TAG.
 COPY bin/longhorn-instance-manager.exe C:/usr/local/bin/longhorn-instance-manager.exe
+COPY bin/lh-dataplane-rs.exe C:/usr/local/bin/lh-dataplane-rs.exe
+COPY bin/lhstor-driver/lhstor.sys C:/usr/local/bin/lhstor-driver/lhstor.sys
+COPY bin/lhstor-driver/lhstor.inf C:/usr/local/bin/lhstor-driver/lhstor.inf
 ENTRYPOINT ["C:\\usr\\local\\bin\\longhorn-instance-manager.exe"]

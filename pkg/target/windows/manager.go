@@ -32,16 +32,21 @@ import (
 const engineDataPortOffset = 1
 
 type Manager struct {
-	mu      sync.Mutex
-	driver  *iscsit.ISCSITargetDriver
-	portal  string
-	targets map[string]*target
+	mu        sync.Mutex
+	driver    *iscsit.ISCSITargetDriver
+	portal    string
+	targets   map[string]*target
+	replicas  map[string]replicaRecord
+	dataplane *dataplaneBridge
 }
 
 type target struct {
-	name    string
-	device  uint64
-	backend *switchableBackingStore
+	name       string
+	volumeName string
+	size       int64
+	engineAddr string
+	device     uint64
+	backend    *switchableBackingStore
 }
 
 type switchableBackingStore struct {
@@ -70,7 +75,13 @@ func NewManager(ctx context.Context, portal string) (*Manager, error) {
 		return nil, err
 	}
 	driver := driverInterface.(*iscsit.ISCSITargetDriver)
-	m := &Manager{driver: driver, portal: advertisedPortal, targets: map[string]*target{}}
+	m := &Manager{
+		driver:   driver,
+		portal:   advertisedPortal,
+		targets:  map[string]*target{},
+		replicas: map[string]replicaRecord{},
+	}
+	m.dataplane = newDataplaneBridge(ctx, m.replayDataplaneState)
 	go func() {
 		if err := driver.RunListener(listener); err != nil {
 			logrus.WithError(err).Error("Windows iSCSI target service stopped")
@@ -102,7 +113,48 @@ func getAdvertisedPortal(listenerAddress, podIP string) (string, error) {
 	return net.JoinHostPort(host, port), nil
 }
 
+func (m *Manager) replayDataplaneState() {
+	m.mu.Lock()
+	replicas := make([]replicaRecord, 0, len(m.replicas))
+	for _, r := range m.replicas {
+		replicas = append(replicas, r)
+	}
+	type volSnap struct {
+		volumeName string
+		size       int64
+		engineAddr string
+	}
+	vols := make([]volSnap, 0, len(m.targets))
+	for _, t := range m.targets {
+		if t.volumeName != "" && t.engineAddr != "" {
+			vols = append(vols, volSnap{volumeName: t.volumeName, size: t.size, engineAddr: t.engineAddr})
+		}
+	}
+	dp := m.dataplane
+	m.mu.Unlock()
+
+	if dp == nil {
+		return
+	}
+	for _, r := range replicas {
+		_ = dp.registerReplica(r.port, r.dir)
+	}
+	for _, v := range vols {
+		_ = dp.registerVolume(v.volumeName, uint64(v.size), v.engineAddr)
+	}
+}
+
 func (m *Manager) Started(p *process.Process) error {
+	if port, dir, ok := parseReplicaProcess(p); ok {
+		m.mu.Lock()
+		m.replicas[p.Name] = replicaRecord{port: port, dir: dir}
+		dp := m.dataplane
+		m.mu.Unlock()
+		if dp != nil {
+			_ = dp.registerReplica(port, dir)
+		}
+		return nil
+	}
 	if !isISCSIEngine(p) {
 		return nil
 	}
@@ -110,7 +162,9 @@ func (m *Manager) Started(p *process.Process) error {
 	if err != nil {
 		return err
 	}
-	backend, err := dialEngine(p.PortStart + engineDataPortOffset)
+	enginePort := p.PortStart + engineDataPortOffset
+	engineAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(enginePort)))
+	backend, err := dialEngine(enginePort)
 	if err != nil {
 		return err
 	}
@@ -149,7 +203,19 @@ func (m *Manager) Started(p *process.Process) error {
 		scsi.DelTargetLUNMap(info.targetName)
 		return err
 	}
-	m.targets[p.Name] = &target{name: info.targetName, device: info.deviceID, backend: store}
+	m.targets[p.Name] = &target{
+		name:       info.targetName,
+		volumeName: info.volumeName,
+		size:       info.size,
+		engineAddr: engineAddr,
+		device:     info.deviceID,
+		backend:    store,
+	}
+	if m.dataplane != nil {
+		if dpErr := m.dataplane.registerVolume(info.volumeName, uint64(info.size), engineAddr); dpErr != nil {
+			logrus.WithError(dpErr).Debugf("LHSTOR dataplane register_volume %s skipped (using shared iSCSI fallback)", info.volumeName)
+		}
+	}
 	logrus.Infof("Windows iSCSI target %s now serves engine %s on shared portal %s", info.targetName, p.Name, m.portal)
 	return nil
 }
@@ -158,16 +224,31 @@ func (m *Manager) SwitchOver(oldProcess, newProcess *process.Process) error {
 	if !isISCSIEngine(newProcess) {
 		return nil
 	}
-	backend, err := dialEngine(newProcess.PortStart + engineDataPortOffset)
+	newEnginePort := newProcess.PortStart + engineDataPortOffset
+	newEngineAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(newEnginePort)))
+	backend, err := dialEngine(newEnginePort)
 	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	t := m.targets[oldProcess.Name]
+	if t != nil {
+		t.engineAddr = newEngineAddr
+		if oldProcess.Name != newProcess.Name {
+			m.targets[newProcess.Name] = t
+			delete(m.targets, oldProcess.Name)
+		}
+	}
+	dp := m.dataplane
 	m.mu.Unlock()
 	if t == nil {
 		backend.Close()
 		return fmt.Errorf("Windows iSCSI target for engine %s is not active", oldProcess.Name)
+	}
+	if dp != nil && t.volumeName != "" {
+		if dpErr := dp.switchEngine(t.volumeName, newEngineAddr); dpErr != nil {
+			logrus.WithError(dpErr).Debugf("LHSTOR dataplane switch_engine %s skipped", t.volumeName)
+		}
 	}
 	// switchTo takes an exclusive lock after the new backend has answered Ping.
 	// Consequently all old-backend I/O drains before ProcessReplace can signal
@@ -177,6 +258,17 @@ func (m *Manager) SwitchOver(oldProcess, newProcess *process.Process) error {
 }
 
 func (m *Manager) Deleted(p *process.Process) error {
+	if _, _, ok := parseReplicaProcess(p); ok {
+		m.mu.Lock()
+		rec, exists := m.replicas[p.Name]
+		delete(m.replicas, p.Name)
+		dp := m.dataplane
+		m.mu.Unlock()
+		if exists && dp != nil {
+			_ = dp.unregisterReplica(rec.port)
+		}
+		return nil
+	}
 	if !isISCSIEngine(p) {
 		return nil
 	}
@@ -190,6 +282,9 @@ func (m *Manager) Deleted(p *process.Process) error {
 	// a session is still present so we never close a backing store under live I/O.
 	if err := m.driver.DeleteTarget(t.name, false); err != nil {
 		return err
+	}
+	if m.dataplane != nil && t.volumeName != "" {
+		_ = m.dataplane.unregisterVolume(t.volumeName)
 	}
 	t.backend.Close()
 	delete(m.targets, p.Name)
@@ -288,6 +383,7 @@ func dialEngine(port int32) (*engineBackend, error) {
 }
 
 type engineInfo struct {
+	volumeName string
 	targetName string
 	deviceID   uint64
 	size       int64
@@ -314,7 +410,7 @@ func parseEngine(p *process.Process) (*engineInfo, error) {
 	targetName := "iqn.2019-10.io.longhorn:" + engineutil.Volume2ISCSIName(volume)
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte(targetName))
-	return &engineInfo{targetName: targetName, deviceID: hash.Sum64(), size: size, blockShift: 9}, nil
+	return &engineInfo{volumeName: volume, targetName: targetName, deviceID: hash.Sum64(), size: size, blockShift: 9}, nil
 }
 
 func isISCSIEngine(p *process.Process) bool {

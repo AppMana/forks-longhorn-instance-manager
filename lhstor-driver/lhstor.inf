@@ -1,0 +1,55 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=SCSIAdapter
+ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider=%AppMana%
+CatalogFile=lhstor.cat
+DriverVer=12/31/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=12
+
+[Manufacturer]
+%AppMana%=AppManaSection,NTamd64.10.0...17763
+
+[AppManaSection.NTamd64.10.0...17763]
+%LhStorDeviceDesc%=LhStorInstall,root\lhstor
+
+[LhStorInstall]
+CopyFiles=LhStorCopyFiles
+
+[LhStorCopyFiles]
+lhstor.sys
+
+[LhStorInstall.HW]
+AddReg=LhStorHwAddReg
+
+[LhStorHwAddReg]
+HKR,"ScsiPort","NeedsSystemShutdownNotification",0x00010001,1
+
+[LhStorInstall.Services]
+AddService=lhstor,0x00000002,LhStorService
+
+[LhStorService]
+DisplayName=%LhStorDeviceDesc%
+ServiceType=1
+StartType=0
+ErrorControl=1
+ServiceBinary=%12%\lhstor.sys
+LoadOrderGroup=SCSI Miniport
+AddReg=LhStorParametersAddReg
+
+[LhStorParametersAddReg]
+HKR,"Parameters","BusType",0x00010001,0x0000000A
+
+[SourceDisksNames.amd64]
+1=%DiskName%,,,
+
+[SourceDisksFiles.amd64]
+lhstor.sys=1
+
+[Strings]
+AppMana="AppMana Longhorn"
+LhStorDeviceDesc="Longhorn LHSTOR Virtual StorPort Miniport"
+DiskName="Longhorn LHSTOR Installation Media"

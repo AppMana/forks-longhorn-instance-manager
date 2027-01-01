@@ -229,3 +229,24 @@ func TestDialEngineOpensMultipleDataConnections(t *testing.T) {
 		t.Fatalf("dialEngine opened %d connections, want %d", got, engineDataConnections)
 	}
 }
+
+func TestParseReplicaProcessExtractsPortAndDirectory(t *testing.T) {
+	rep := &process.Process{
+		Name:      "pvc-123-r-abcdef",
+		Args:      []string{"--volume-name", "pvc-123", "replica", `C:\var\lib\longhorn\replicas\pvc-123-abcdef`, "--size", "1073741824"},
+		PortStart: 10015,
+	}
+	port, dir, ok := parseReplicaProcess(rep)
+	if !ok || port != 10015 || dir != `C:\var\lib\longhorn\replicas\pvc-123-abcdef` {
+		t.Fatalf("parseReplicaProcess(rep) = (%d, %q, %v), want (10015, replicaDir, true)", port, dir, ok)
+	}
+
+	eng := &process.Process{
+		Name:      "pvc-123-e-abcdef",
+		Args:      []string{"controller", "pvc-123", "--frontend", "tgt-iscsi", "--size", "1073741824"},
+		PortStart: 10000,
+	}
+	if _, _, ok := parseReplicaProcess(eng); ok {
+		t.Fatal("engine process should not be classified as replica process")
+	}
+}
