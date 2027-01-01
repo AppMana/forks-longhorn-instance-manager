@@ -278,8 +278,14 @@ func (m *Manager) Deleted(p *process.Process) error {
 	if t == nil {
 		return nil
 	}
-	// CSI disconnects the initiator before engine teardown. Refuse deletion if
-	// a session is still present so we never close a backing store under live I/O.
+	// CSI unstages & detaches the LHSTOR virtual disk (or disconnects iSCSI)
+	// after flushing the Windows volume cache in NodeUnstageVolume. Refuse
+	// deletion while a live engine still has an attached LHSTOR disk or iSCSI
+	// session so we never tear down the backing store before dirty NTFS/ReFS
+	// cache pages flush.
+	if (p == nil || !p.IsStopped()) && m.dataplane != nil && t.volumeName != "" && m.dataplane.isVolumeAttached(t.volumeName) {
+		return fmt.Errorf("LHSTOR virtual disk for volume %s is still attached on this node", t.volumeName)
+	}
 	if err := m.driver.DeleteTarget(t.name, false); err != nil {
 		return err
 	}

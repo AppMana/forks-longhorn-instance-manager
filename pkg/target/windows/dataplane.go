@@ -35,11 +35,18 @@ type dataplaneRequest struct {
 	NewEngine   string `json:"new_engine_addr,omitempty"`
 }
 
+type dataplaneVolumeStat struct {
+	VolumeName string  `json:"volume_name"`
+	Attached   bool    `json:"attached"`
+	DiskNumber *uint32 `json:"disk_number,omitempty"`
+}
+
 type dataplaneResponse struct {
-	OK                bool   `json:"ok"`
-	Error             string `json:"error,omitempty"`
-	KernelDriverReady *bool  `json:"kernel_driver_ready,omitempty"`
-	RevisionDelta     *int64 `json:"revision_delta,omitempty"`
+	OK                bool                  `json:"ok"`
+	Error             string                `json:"error,omitempty"`
+	KernelDriverReady *bool                 `json:"kernel_driver_ready,omitempty"`
+	RevisionDelta     *int64                `json:"revision_delta,omitempty"`
+	Stats             []dataplaneVolumeStat `json:"stats,omitempty"`
 }
 
 type replicaRecord struct {
@@ -227,6 +234,25 @@ func (b *dataplaneBridge) unregisterVolume(volumeName string) error {
 		VolumeName: volumeName,
 	})
 	return err
+}
+
+func (b *dataplaneBridge) isVolumeAttached(volumeName string) bool {
+	if b == nil || volumeName == "" {
+		return false
+	}
+	resp, err := b.call(dataplaneRequest{
+		Op:         "query_stats",
+		VolumeName: volumeName,
+	})
+	if err != nil || resp == nil {
+		return false
+	}
+	for _, st := range resp.Stats {
+		if st.VolumeName == volumeName && st.Attached {
+			return true
+		}
+	}
+	return false
 }
 
 func parseReplicaProcess(p *process.Process) (uint16, string, bool) {

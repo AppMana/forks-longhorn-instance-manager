@@ -219,7 +219,12 @@ func (p *Process) StopWithSignal(signal syscall.Signal) {
 }
 
 func (p *Process) IsStopped() bool {
-	p.lock.RLock()
-	defer p.lock.RUnlock()
+	if p == nil {
+		return true
+	}
+	if p.lock != nil {
+		p.lock.RLock()
+		defer p.lock.RUnlock()
+	}
 	return p.State == StateStopped || p.State == StateError
 }

@@ -3,12 +3,17 @@
 package windows
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
+	"fmt"
 	"net"
 	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/Microsoft/go-winio"
 	"github.com/gostor/gotgt/pkg/api"
 	"github.com/gostor/gotgt/pkg/scsi"
 	"github.com/longhorn/longhorn-engine/pkg/dataconn"
@@ -248,5 +253,83 @@ func TestParseReplicaProcessExtractsPortAndDirectory(t *testing.T) {
 	}
 	if _, _, ok := parseReplicaProcess(eng); ok {
 		t.Fatal("engine process should not be classified as replica process")
+	}
+}
+
+func TestManagerRefusesDeleteWhileLHSTORDiskAttached(t *testing.T) {
+	pipePath := fmt.Sprintf(`\\.\pipe\lhstor-mgr-test-%d`, time.Now().UnixNano())
+	ln, err := winio.ListenPipe(pipePath, nil)
+	if err != nil {
+		t.Fatalf("ListenPipe: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+
+	var attached atomic.Bool
+	attached.Store(true)
+	var unregisterCalls atomic.Int32
+
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer func() { _ = c.Close() }()
+				line, err := bufio.NewReader(c).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req dataplaneRequest
+				_ = json.Unmarshal(line, &req)
+				resp := dataplaneResponse{OK: true}
+				switch req.Op {
+				case "query_stats":
+					resp.Stats = []dataplaneVolumeStat{{
+						VolumeName: req.VolumeName,
+						Attached:   attached.Load(),
+					}}
+				case "unregister_volume":
+					unregisterCalls.Add(1)
+				}
+				raw, _ := json.Marshal(resp)
+				_, _ = c.Write(append(raw, '\n'))
+			}(conn)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	mgr, err := NewManager(ctx, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	mgr.dataplane = &dataplaneBridge{pipePath: pipePath}
+
+	p := &process.Process{
+		Name:      "vol-drain-e-0",
+		State:     process.StateRunning,
+		Args:      []string{"controller", "vol-drain", "--frontend", "tgt-iscsi", "--size", "1048576"},
+		PortStart: startTestDataEngine(t),
+	}
+	if err := mgr.Started(p); err != nil {
+		t.Fatalf("Started: %v", err)
+	}
+
+	// While LHSTOR virtual disk is still attached (NodeUnstageVolume not finished), Deleted MUST refuse teardown!
+	if err := mgr.Deleted(p); err == nil {
+		t.Fatal("expected Deleted to refuse engine teardown while LHSTOR virtual disk is still attached")
+	}
+	if got := unregisterCalls.Load(); got != 0 {
+		t.Fatalf("unregister_volume called %d times while disk still attached, want 0", got)
+	}
+
+	// Once NodeUnstageVolume flushes cache and detaches the LHSTOR disk, Deleted succeeds cleanly.
+	attached.Store(false)
+	if err := mgr.Deleted(p); err != nil {
+		t.Fatalf("Deleted after LHSTOR detach failed: %v", err)
+	}
+	if got := unregisterCalls.Load(); got != 1 {
+		t.Fatalf("unregister_volume called %d times after detach, want 1", got)
 	}
 }
