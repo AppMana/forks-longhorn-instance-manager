@@ -27,6 +27,7 @@ static const GUID LHSTOR_ADAPTER_GUID = {
 #define LHSTOR_HARDWARE_ID            "root\\lhstor"
 #define LHSTOR_MAGIC                  0x52545348U /* 'HSTR' */
 #define LHSTOR_ABI_VERSION            1U
+#define LHSTOR_DRIVER_REVISION        2U
 
 #define LHSTOR_MAX_TARGETS            8U
 #define LHSTOR_MAX_LUNS_PER_TARGET    8U
@@ -139,7 +140,7 @@ typedef struct _LhStorPingResp {
     lh_u32 max_disks;
     lh_u32 max_transfer_bytes;
     lh_u32 active_disks;
-    lh_u32 reserved;
+    lh_u32 driver_revision;
 } LhStorPingResp;
 
 typedef struct _LhStorCreateDiskReq {

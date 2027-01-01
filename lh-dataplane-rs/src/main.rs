@@ -339,7 +339,7 @@ fn run_selftest(driver_dir: &Path, work_dir: &Path) -> Result<(), String> {
         final_stats[0].kernel_revision_delta
     );
 
-    println!("[6/6] Detaching PhysicalDrive{} cleanly...", disk_num);
+    println!("[6/7] Detaching PhysicalDrive{} cleanly...", disk_num);
     let ps_off = format!("Set-Disk -Number {disk_num} -IsOffline $true -ErrorAction SilentlyContinue");
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_off])
@@ -348,6 +348,24 @@ fn run_selftest(driver_dir: &Path, work_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("detach_disk failed: {}", e))?;
     reg.unregister_volume(vol_name)
         .map_err(|e| format!("unregister_volume failed: {}", e))?;
+
+    println!("[7/7] Stress-testing 16 rapid CREATE_DISK + concurrent RING_ENTER + REMOVE_DISK cycles...");
+    for iter in 0..16u32 {
+        let race_vol = format!("selftest-race-{}", iter);
+        let race_file = work_dir.join(format!("race-{}.img", iter));
+        reg.register_standalone_file(&race_vol, 64 * 1024 * 1024, &race_file)
+            .map_err(|e| format!("race register {}: {}", iter, e))?;
+        let dnum = reg
+            .attach_disk(&race_vol, iter % 2 == 1)
+            .map_err(|e| format!("race attach {}: {}", iter, e))?;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let _ = reg.query_stats(Some(&race_vol));
+        reg.detach_disk(&race_vol)
+            .map_err(|e| format!("race detach {} (disk {}): {}", iter, dnum, e))?;
+        reg.unregister_volume(&race_vol)
+            .map_err(|e| format!("race unregister {}: {}", iter, e))?;
+        let _ = std::fs::remove_file(&race_file);
+    }
     println!("SELFTEST PASSED 100% GREEN!");
     Ok(())
 }

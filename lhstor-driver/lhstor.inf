@@ -4,7 +4,7 @@ Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%AppMana%
 CatalogFile=lhstor.cat
-DriverVer=12/31/2026,1.0.0.0
+DriverVer=01/01/2027,1.0.2.0
 PnpLockdown=1
 
 [DestinationDirs]
@@ -34,7 +34,7 @@ AddService=lhstor,0x00000002,LhStorService
 [LhStorService]
 DisplayName=%LhStorDeviceDesc%
 ServiceType=1
-StartType=0
+StartType=3
 ErrorControl=1
 ServiceBinary=%12%\lhstor.sys
 LoadOrderGroup=SCSI Miniport

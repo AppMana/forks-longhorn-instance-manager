@@ -36,16 +36,29 @@ mod win_impl {
 
     impl LhStorAdapter {
         pub fn ensure_installed_and_open(driver_dir: &Path) -> io::Result<Self> {
+            let base_dir = PathBuf::from(r"C:\var\lib\longhorn\lhstor-driver");
+            let _ = std::fs::create_dir_all(&base_dir);
+            if let Ok(exe) = std::env::current_exe() {
+                let dst_exe = base_dir.join("lh-dataplane-rs.exe");
+                if exe != dst_exe {
+                    let _ = std::fs::copy(&exe, &dst_exe);
+                }
+            }
+
             if let Ok(adapter) = Self::open_existing() {
                 if let Ok(ping) = adapter.ping() {
-                    if ping.magic == LHSTOR_MAGIC && ping.abi_version == LHSTOR_ABI_VERSION {
+                    if ping.magic == LHSTOR_MAGIC
+                        && ping.abi_version == LHSTOR_ABI_VERSION
+                        && ping.driver_revision >= LHSTOR_DRIVER_REVISION
+                    {
                         return Ok(adapter);
                     }
                 }
             }
 
-            let stage_dir = PathBuf::from(r"C:\var\lib\longhorn\lhstor-driver");
+            let stage_dir = base_dir.join("pkg");
             std::fs::create_dir_all(&stage_dir)?;
+            let _ = std::fs::remove_file(stage_dir.join("lhstor.cat"));
             let src_sys = driver_dir.join("lhstor.sys");
             let src_inf = driver_dir.join("lhstor.inf");
             let dst_sys = stage_dir.join("lhstor.sys");
@@ -116,6 +129,12 @@ mod win_impl {
                 if let Ok(adapter) = Self::open_existing() {
                     if let Ok(ping) = adapter.ping() {
                         if ping.magic == LHSTOR_MAGIC && ping.abi_version == LHSTOR_ABI_VERSION {
+                            if ping.driver_revision < LHSTOR_DRIVER_REVISION && reboot_req != 0 {
+                                eprintln!(
+                                    "lh-dataplane-rs: staged lhstor.sys rev {} into DriverStore (active rev {}; node reboot required to reload StorPort miniport)",
+                                    LHSTOR_DRIVER_REVISION, ping.driver_revision
+                                );
+                            }
                             return Ok(adapter);
                         }
                     }

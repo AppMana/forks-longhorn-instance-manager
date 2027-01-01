@@ -98,6 +98,7 @@ typedef struct _LHSTOR_ADAPTER_EXT {
     UNICODE_STRING DeviceInterface;
     BOOLEAN        InterfaceEnabled;
     KSPIN_LOCK     AdapterLock;
+    KMUTEX         ControlMutex;
     UINT64         NextDiskSeq;
 
     /* Ring-0 Direct NVMe worker pool */
@@ -134,10 +135,16 @@ static FORCEINLINE UINT64 LhBswap64(UINT64 x) {
 
 static PVOID LhStorGetSrbBuffer(PLHSTOR_ADAPTER_EXT Ext, PVOID Srb) {
     PVOID sysVa = NULL;
-    if (StorPortGetSystemAddress(Ext, (PSCSI_REQUEST_BLOCK)Srb, &sysVa) == STOR_STATUS_SUCCESS && sysVa != NULL) {
+    if (StorPortGetSystemAddress(Ext, (PSCSI_REQUEST_BLOCK)Srb, &sysVa) == STOR_STATUS_SUCCESS &&
+        sysVa != NULL &&
+        ((ULONG_PTR)sysVa >= (ULONG_PTR)MM_SYSTEM_RANGE_START)) {
         return sysVa;
     }
-    return SrbGetDataBuffer(Srb);
+    sysVa = SrbGetDataBuffer(Srb);
+    if (sysVa != NULL && ((ULONG_PTR)sysVa >= (ULONG_PTR)MM_SYSTEM_RANGE_START)) {
+        return sysVa;
+    }
+    return NULL;
 }
 
 static VOID LhStorSetSense(PVOID Srb, UCHAR SenseKey, UCHAR Asc, UCHAR Ascq) {
@@ -173,15 +180,24 @@ static PLHSTOR_DISK LhStorFindDiskByAddr(PLHSTOR_ADAPTER_EXT Ext, UCHAR PathId, 
     return &Ext->Disks[idx];
 }
 
-static PLHSTOR_DISK LhStorFindDiskById(PLHSTOR_ADAPTER_EXT Ext, UINT64 DiskId) {
-    ULONG i;
+static PLHSTOR_DISK LhStorAcquireDiskById(PLHSTOR_ADAPTER_EXT Ext, UINT64 DiskId) {
+    KIRQL        irql;
+    ULONG        i;
+    PLHSTOR_DISK found = NULL;
+
+    KeAcquireSpinLock(&Ext->AdapterLock, &irql);
     for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
-        if (InterlockedCompareExchange(&Ext->Disks[i].InUse, 0, 0) != 0 &&
+        if (Ext->Disks[i].InUse != 0 &&
+            Ext->Disks[i].Stopping == 0 &&
             Ext->Disks[i].DiskId == DiskId) {
-            return &Ext->Disks[i];
+            if (ExAcquireRundownProtection(&Ext->Disks[i].DiskRundown)) {
+                found = &Ext->Disks[i];
+            }
+            break;
         }
     }
-    return NULL;
+    KeReleaseSpinLock(&Ext->AdapterLock, irql);
+    return found;
 }
 
 static BOOLEAN LhStorBitmapAllSet(LhStorSharedRegion* Shared, UINT64 ByteOffset, ULONG ByteLen) {
@@ -999,6 +1015,13 @@ static BOOLEAN LhStorHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Legacy
             StorPortNotification(RequestComplete, Ext, Srb);
             return TRUE;
         }
+        if (InterlockedCompareExchange(&disk->Stopping, 0, 0) != 0 ||
+            InterlockedCompareExchange(&disk->InUse, 0, 0) == 0) {
+            ExReleaseRundownProtection(&disk->DiskRundown);
+            SrbSetSrbStatus(Srb, SRB_STATUS_NO_DEVICE);
+            StorPortNotification(RequestComplete, Ext, Srb);
+            return TRUE;
+        }
 
         op = cdb->AsByte[0];
         switch (op) {
@@ -1342,8 +1365,15 @@ static INT64 LhStorUnbindDirectInternal(PLHSTOR_DISK Disk) {
     return flushedRev;
 }
 
-static VOID LhStorCleanupDisk(PLHSTOR_ADAPTER_EXT Ext, PLHSTOR_DISK Disk, PINT64 OutRevDelta) {
+static VOID LhStorCleanupDisk(
+    PLHSTOR_ADAPTER_EXT Ext,
+    PLHSTOR_DISK        Disk,
+    PINT64              OutRevDelta,
+    BOOLEAN             NotifyBusChange)
+{
+    KIRQL irql;
     INT64 rev;
+
     InterlockedExchange(&Disk->Stopping, 1);
     if (Disk->Shared != NULL) {
         Disk->Shared->stopping = 1;
@@ -1374,8 +1404,23 @@ static VOID LhStorCleanupDisk(PLHSTOR_ADAPTER_EXT Ext, PLHSTOR_DISK Disk, PINT64
         Disk->SectionObject = NULL;
     }
 
+    KeAcquireSpinLock(&Ext->AdapterLock, &irql);
+    Disk->DiskId = 0;
     InterlockedExchange(&Disk->InUse, 0);
-    StorPortNotification(BusChangeDetected, Ext, 0);
+    KeReleaseSpinLock(&Ext->AdapterLock, irql);
+
+    if (NotifyBusChange) {
+        StorPortNotification(BusChangeDetected, Ext, 0);
+    }
+}
+
+static VOID LhStorReleaseFailedSlot(PLHSTOR_ADAPTER_EXT Ext, PLHSTOR_DISK Disk) {
+    KIRQL irql;
+    KeAcquireSpinLock(&Ext->AdapterLock, &irql);
+    Disk->DiskId   = 0;
+    Disk->Stopping = 1;
+    InterlockedExchange(&Disk->InUse, 0);
+    KeReleaseSpinLock(&Ext->AdapterLock, irql);
 }
 
 static NTSTATUS LhStorHandleIoctl(
@@ -1413,6 +1458,7 @@ static NTSTATUS LhStorHandleIoctl(
         resp->max_disks          = LHSTOR_MAX_DISKS;
         resp->max_transfer_bytes = LHSTOR_MAX_TRANSFER_BYTES;
         resp->active_disks       = active;
+        resp->driver_revision    = LHSTOR_DRIVER_REVISION;
         *OutBytes = sizeof(*resp);
         return STATUS_SUCCESS;
     }
@@ -1449,6 +1495,8 @@ static NTSTATUS LhStorHandleIoctl(
         req.volume_name[127]  = '\0';
         req.serial_number[63] = '\0';
 
+        KeWaitForSingleObject(&Ext->ControlMutex, Executive, KernelMode, FALSE, NULL);
+
         KeAcquireSpinLock(&Ext->AdapterLock, &irql);
         for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
             if (Ext->Disks[i].InUse != 0 && !Ext->Disks[i].Stopping &&
@@ -1465,6 +1513,7 @@ static NTSTATUS LhStorHandleIoctl(
                     KernelMode,
                     &secHandle);
                 if (!NT_SUCCESS(status)) {
+                    KeReleaseMutex(&Ext->ControlMutex, FALSE);
                     return status;
                 }
                 userViewSize = sizeof(LhStorSharedRegion);
@@ -1481,6 +1530,7 @@ static NTSTATUS LhStorHandleIoctl(
                     PAGE_READWRITE);
                 ZwClose(secHandle);
                 if (!NT_SUCCESS(status)) {
+                    KeReleaseMutex(&Ext->ControlMutex, FALSE);
                     return status;
                 }
                 disk->OwnerPid = req.owner_pid;
@@ -1493,13 +1543,14 @@ static NTSTATUS LhStorHandleIoctl(
                 resp->target_id       = disk->TargetId;
                 resp->lun_id          = disk->LunId;
                 *OutBytes = sizeof(*resp);
+                KeReleaseMutex(&Ext->ControlMutex, FALSE);
                 return STATUS_SUCCESS;
             }
         }
         for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
             if (Ext->Disks[i].InUse == 0) {
                 Ext->Disks[i].InUse    = 1;
-                Ext->Disks[i].Stopping = 1; /* hold hidden from HwStartIo until initialized */
+                Ext->Disks[i].Stopping = 1; /* hold hidden from HwStartIo & IOCTLs until initialized */
                 Ext->NextDiskSeq++;
                 Ext->Disks[i].DiskId   = (Ext->NextDiskSeq << 8) | (UINT64)i;
                 slot = i;
@@ -1509,6 +1560,7 @@ static NTSTATUS LhStorHandleIoctl(
         KeReleaseSpinLock(&Ext->AdapterLock, irql);
 
         if (slot == 0xFFFFFFFFU) {
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
         disk = &Ext->Disks[slot];
@@ -1517,14 +1569,16 @@ static NTSTATUS LhStorHandleIoctl(
         secSize.QuadPart = (LONGLONG)sizeof(LhStorSharedRegion);
         status = ZwCreateSection(&secHandle, SECTION_ALL_ACCESS, &oa, &secSize, PAGE_READWRITE, SEC_COMMIT, NULL);
         if (!NT_SUCCESS(status)) {
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return status;
         }
 
         status = ObReferenceObjectByHandle(secHandle, SECTION_ALL_ACCESS, NULL, KernelMode, &secObj, NULL);
         if (!NT_SUCCESS(status)) {
             ZwClose(secHandle);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return status;
         }
 
@@ -1533,7 +1587,8 @@ static NTSTATUS LhStorHandleIoctl(
         if (!NT_SUCCESS(status)) {
             ObDereferenceObject(secObj);
             ZwClose(secHandle);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return status;
         }
 
@@ -1542,7 +1597,8 @@ static NTSTATUS LhStorHandleIoctl(
             MmUnmapViewInSystemSpace(sysView);
             ObDereferenceObject(secObj);
             ZwClose(secHandle);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
@@ -1557,7 +1613,8 @@ static NTSTATUS LhStorHandleIoctl(
             MmUnmapViewInSystemSpace(sysView);
             ObDereferenceObject(secObj);
             ZwClose(secHandle);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return NT_SUCCESS(status) ? STATUS_INSUFFICIENT_RESOURCES : status;
         }
 
@@ -1568,7 +1625,8 @@ static NTSTATUS LhStorHandleIoctl(
             MmUnmapViewInSystemSpace(sysView);
             ObDereferenceObject(secObj);
             ZwClose(secHandle);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
@@ -1590,7 +1648,8 @@ static NTSTATUS LhStorHandleIoctl(
             IoFreeMdl(mdl);
             MmUnmapViewInSystemSpace(sysView);
             ObDereferenceObject(secObj);
-            InterlockedExchange(&disk->InUse, 0);
+            LhStorReleaseFailedSlot(Ext, disk);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return status;
         }
 
@@ -1627,7 +1686,11 @@ static NTSTATUS LhStorHandleIoctl(
         disk->DirectFileHandle   = NULL;
 
         MemoryBarrier();
+        KeAcquireSpinLock(&Ext->AdapterLock, &irql);
         InterlockedExchange(&disk->Stopping, 0);
+        KeReleaseSpinLock(&Ext->AdapterLock, irql);
+        KeReleaseMutex(&Ext->ControlMutex, FALSE);
+
         StorPortNotification(BusChangeDetected, Ext, 0);
 
         RtlZeroMemory(resp, sizeof(*resp));
@@ -1642,20 +1705,38 @@ static NTSTATUS LhStorHandleIoctl(
     }
 
     case LHSTOR_OP_REMOVE_DISK: {
-        LhStorRemoveDiskReq  req;
+        LhStorRemoveDiskReq   req;
         LhStorRemoveDiskResp* resp = (LhStorRemoveDiskResp*)Buf;
-        PLHSTOR_DISK         disk;
-        INT64                rev = 0;
+        PLHSTOR_DISK          disk = NULL;
+        KIRQL                 irql;
+        ULONG                 i;
+        INT64                 rev = 0;
 
         if (InLen < sizeof(LhStorRemoveDiskReq) || OutLen < sizeof(LhStorRemoveDiskResp)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorRemoveDiskReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
+
+        KeWaitForSingleObject(&Ext->ControlMutex, Executive, KernelMode, FALSE, NULL);
+        KeAcquireSpinLock(&Ext->AdapterLock, &irql);
+        for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
+            if (Ext->Disks[i].InUse != 0 &&
+                Ext->Disks[i].Stopping == 0 &&
+                Ext->Disks[i].DiskId == req.disk_id) {
+                InterlockedExchange(&Ext->Disks[i].Stopping, 1);
+                disk = &Ext->Disks[i];
+                break;
+            }
+        }
+        KeReleaseSpinLock(&Ext->AdapterLock, irql);
+
         if (disk == NULL) {
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_NOT_FOUND;
         }
-        LhStorCleanupDisk(Ext, disk, &rev);
+        LhStorCleanupDisk(Ext, disk, &rev, TRUE);
+        KeReleaseMutex(&Ext->ControlMutex, FALSE);
+
         resp->flushed_revision_delta = rev;
         *OutBytes = sizeof(*resp);
         return STATUS_SUCCESS;
@@ -1676,12 +1757,15 @@ static NTSTATUS LhStorHandleIoctl(
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorBindDirectReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
-        if (disk == NULL || disk->Stopping) {
-            return STATUS_NOT_FOUND;
-        }
         if (req.nt_path_chars == 0 || req.nt_path_chars >= 260) {
             return STATUS_INVALID_PARAMETER;
+        }
+
+        KeWaitForSingleObject(&Ext->ControlMutex, Executive, KernelMode, FALSE, NULL);
+        disk = LhStorAcquireDiskById(Ext, req.disk_id);
+        if (disk == NULL) {
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
+            return STATUS_NOT_FOUND;
         }
 
         (void)LhStorUnbindDirectInternal(disk);
@@ -1706,6 +1790,8 @@ static NTSTATUS LhStorHandleIoctl(
             NULL,
             0);
         if (!NT_SUCCESS(status)) {
+            ExReleaseRundownProtection(&disk->DiskRundown);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return status;
         }
 
@@ -1717,63 +1803,85 @@ static NTSTATUS LhStorHandleIoctl(
         InterlockedExchange(&disk->DirectReadEnabled, req.enable_direct_read ? 1 : 0);
         InterlockedExchange(&disk->DirectWriteEnabled, req.enable_direct_write ? 1 : 0);
         KeReleaseSpinLock(&disk->RingLock, irql);
+
+        ExReleaseRundownProtection(&disk->DiskRundown);
+        KeReleaseMutex(&Ext->ControlMutex, FALSE);
         return STATUS_SUCCESS;
     }
 
     case LHSTOR_OP_UNBIND_DIRECT: {
-        LhStorUnbindDirectReq  req;
+        LhStorUnbindDirectReq   req;
         LhStorUnbindDirectResp* resp = (LhStorUnbindDirectResp*)Buf;
-        PLHSTOR_DISK           disk;
+        PLHSTOR_DISK            disk;
+        INT64                   flushed;
 
         if (InLen < sizeof(LhStorUnbindDirectReq) || OutLen < sizeof(LhStorUnbindDirectResp)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorUnbindDirectReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
+
+        KeWaitForSingleObject(&Ext->ControlMutex, Executive, KernelMode, FALSE, NULL);
+        disk = LhStorAcquireDiskById(Ext, req.disk_id);
         if (disk == NULL) {
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_NOT_FOUND;
         }
-        resp->flushed_revision_delta = LhStorUnbindDirectInternal(disk);
+        flushed = LhStorUnbindDirectInternal(disk);
+        ExReleaseRundownProtection(&disk->DiskRundown);
+        KeReleaseMutex(&Ext->ControlMutex, FALSE);
+
+        resp->flushed_revision_delta = flushed;
         *OutBytes = sizeof(*resp);
         return STATUS_SUCCESS;
     }
 
     case LHSTOR_OP_RING_ENTER: {
-        LhStorRingEnterReq  req;
+        LhStorRingEnterReq   req;
         LhStorRingEnterResp* resp = (LhStorRingEnterResp*)Buf;
-        PLHSTOR_DISK        disk;
-        ULONG               completed;
-        UINT32              sqAvail;
+        PLHSTOR_DISK         disk;
+        LhStorSharedRegion*  shared;
+        ULONG                completed;
+        UINT32               sqAvail;
 
         if (InLen < sizeof(LhStorRingEnterReq) || OutLen < sizeof(LhStorRingEnterResp)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorRingEnterReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
-        if (disk == NULL || disk->Shared == NULL) {
+        disk = LhStorAcquireDiskById(Ext, req.disk_id);
+        if (disk == NULL) {
+            return STATUS_NOT_FOUND;
+        }
+        shared = disk->Shared;
+        if (shared == NULL) {
+            ExReleaseRundownProtection(&disk->DiskRundown);
             return STATUS_NOT_FOUND;
         }
 
         completed = LhStorCompleteReadyCq(Ext, disk);
-        sqAvail   = disk->Shared->sq_tail - disk->Shared->sq_head;
+        sqAvail   = shared->sq_tail - shared->sq_head;
 
-        if (sqAvail == 0 && req.wait_for_sq != 0 && !disk->Stopping) {
-            PVOID         waitObjs[2] = { &disk->SqEvent, &disk->StopEvent };
-            LARGE_INTEGER timeout;
+        if (sqAvail == 0 && req.wait_for_sq != 0 && InterlockedCompareExchange(&disk->Stopping, 0, 0) == 0) {
+            PVOID          waitObjs[2] = { &disk->SqEvent, &disk->StopEvent };
+            LARGE_INTEGER  timeout;
             PLARGE_INTEGER pTimeout = NULL;
             if (req.timeout_ms > 0) {
                 timeout.QuadPart = -((LONGLONG)req.timeout_ms * 10000LL);
                 pTimeout = &timeout;
             }
-            KeWaitForMultipleObjects(2, waitObjs, WaitAny, Executive, KernelMode, TRUE, pTimeout, NULL);
-            sqAvail = disk->Shared->sq_tail - disk->Shared->sq_head;
+            KeWaitForMultipleObjects(2, waitObjs, WaitAny, Executive, KernelMode, FALSE, pTimeout, NULL);
+            if (InterlockedCompareExchange(&disk->Stopping, 0, 0) == 0) {
+                sqAvail = shared->sq_tail - shared->sq_head;
+            } else {
+                sqAvail = 0;
+            }
         }
 
         RtlZeroMemory(resp, sizeof(*resp));
         resp->cq_completed = completed;
         resp->sq_available = sqAvail;
-        resp->stopping     = disk->Stopping ? 1U : 0U;
+        resp->stopping     = (InterlockedCompareExchange(&disk->Stopping, 0, 0) != 0) ? 1U : 0U;
         *OutBytes = sizeof(*resp);
+        ExReleaseRundownProtection(&disk->DiskRundown);
         return STATUS_SUCCESS;
     }
 
@@ -1785,44 +1893,59 @@ static NTSTATUS LhStorHandleIoctl(
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorResizeDiskReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
+
+        KeWaitForSingleObject(&Ext->ControlMutex, Executive, KernelMode, FALSE, NULL);
+        disk = LhStorAcquireDiskById(Ext, req.disk_id);
         if (disk == NULL) {
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_NOT_FOUND;
         }
         if (req.new_size_bytes == 0 || (req.new_size_bytes % disk->LogicalBlockSize) != 0) {
+            ExReleaseRundownProtection(&disk->DiskRundown);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
             return STATUS_INVALID_PARAMETER;
         }
         InterlockedExchange64(&disk->DiskSizeBytes, (LONGLONG)req.new_size_bytes);
+        ExReleaseRundownProtection(&disk->DiskRundown);
+        KeReleaseMutex(&Ext->ControlMutex, FALSE);
+
         StorPortNotification(BusChangeDetected, Ext, 0);
         return STATUS_SUCCESS;
     }
 
     case LHSTOR_OP_QUERY_DISK: {
-        LhStorQueryDiskReq  req;
+        LhStorQueryDiskReq   req;
         LhStorQueryDiskResp* resp = (LhStorQueryDiskResp*)Buf;
-        PLHSTOR_DISK        disk;
+        PLHSTOR_DISK         disk;
+        LhStorSharedRegion*  shared;
 
         if (InLen < sizeof(LhStorQueryDiskReq) || OutLen < sizeof(LhStorQueryDiskResp)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         req = *(LhStorQueryDiskReq*)Buf;
-        disk = LhStorFindDiskById(Ext, req.disk_id);
-        if (disk == NULL || disk->Shared == NULL) {
+        disk = LhStorAcquireDiskById(Ext, req.disk_id);
+        if (disk == NULL) {
+            return STATUS_NOT_FOUND;
+        }
+        shared = disk->Shared;
+        if (shared == NULL) {
+            ExReleaseRundownProtection(&disk->DiskRundown);
             return STATUS_NOT_FOUND;
         }
         RtlZeroMemory(resp, sizeof(*resp));
         resp->disk_id               = disk->DiskId;
         resp->disk_size_bytes       = (UINT64)InterlockedCompareExchange64(&disk->DiskSizeBytes, 0, 0);
-        resp->kernel_direct_reads   = disk->Shared->kernel_direct_reads;
-        resp->kernel_direct_writes  = disk->Shared->kernel_direct_writes;
-        resp->ring_requests         = disk->Shared->ring_requests;
-        resp->kernel_revision_delta = disk->Shared->kernel_revision_delta;
+        resp->kernel_direct_reads   = shared->kernel_direct_reads;
+        resp->kernel_direct_writes  = shared->kernel_direct_writes;
+        resp->ring_requests         = shared->ring_requests;
+        resp->kernel_revision_delta = shared->kernel_revision_delta;
         resp->path_id               = disk->PathId;
         resp->target_id             = disk->TargetId;
         resp->lun_id                = disk->LunId;
         resp->direct_read_enabled   = (UINT8)(disk->DirectReadEnabled ? 1 : 0);
         resp->direct_write_enabled  = (UINT8)(disk->DirectWriteEnabled ? 1 : 0);
         *OutBytes = sizeof(*resp);
+        ExReleaseRundownProtection(&disk->DiskRundown);
         return STATUS_SUCCESS;
     }
 
@@ -1891,6 +2014,7 @@ static ULONG LhStorHwFindAdapter(
     Ext->AdapterDeviceObject  = (PDEVICE_OBJECT)adapterDo;
     Ext->PhysicalDeviceObject = (PDEVICE_OBJECT)pdo;
     KeInitializeSpinLock(&Ext->AdapterLock);
+    KeInitializeMutex(&Ext->ControlMutex, 0);
     KeInitializeSpinLock(&Ext->DirectQueueLock);
     InitializeListHead(&Ext->DirectQueueHead);
     KeInitializeSemaphore(&Ext->DirectQueueSem, 0, MAXLONG);
@@ -1958,7 +2082,7 @@ static VOID LhStorHwFreeAdapterResources(PVOID DeviceExtension) {
 
     for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
         if (InterlockedCompareExchange(&Ext->Disks[i].InUse, 0, 0) != 0) {
-            LhStorCleanupDisk(Ext, &Ext->Disks[i], NULL);
+            LhStorCleanupDisk(Ext, &Ext->Disks[i], NULL, FALSE);
         }
     }
 
