@@ -135,7 +135,15 @@ mod win_impl {
             let device_path = paths.into_iter().next().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotFound, "LHSTOR adapter interface not found")
             })?;
-            let wide = to_wide_null(OsStr::new(&device_path));
+            Self::open_path(&device_path)
+        }
+
+        pub fn reopen(&self) -> io::Result<Self> {
+            Self::open_path(&self.device_path)
+        }
+
+        fn open_path(device_path: &str) -> io::Result<Self> {
+            let wide = to_wide_null(OsStr::new(device_path));
             let h = unsafe {
                 CreateFileW(
                     wide.as_ptr(),
@@ -143,7 +151,7 @@ mod win_impl {
                     FILE_SHARE_READ | FILE_SHARE_WRITE,
                     core::ptr::null(),
                     OPEN_EXISTING,
-                    FILE_ATTRIBUTE_NORMAL,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
                     0,
                 )
             };
@@ -152,7 +160,7 @@ mod win_impl {
             }
             Ok(Self {
                 handle: h,
-                device_path,
+                device_path: device_path.to_string(),
             })
         }
 
@@ -174,6 +182,8 @@ mod win_impl {
                     size_of::<Req>(),
                 );
             }
+            let ev = ScopedEvent::new()?;
+            let mut ov = ev.overlapped(0);
             let mut returned = 0u32;
             let ok = unsafe {
                 DeviceIoControl(
@@ -184,11 +194,20 @@ mod win_impl {
                     buf.as_mut_ptr().cast(),
                     size_of::<Resp>() as u32,
                     &mut returned,
-                    core::ptr::null_mut(),
+                    &mut ov,
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_IO_PENDING) {
+                    let ok2 =
+                        unsafe { GetOverlappedResult(self.handle, &ov, &mut returned, 1) };
+                    if ok2 == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    return Err(err);
+                }
             }
             let mut resp = Resp::default();
             if size_of::<Resp>() > 0 {
@@ -359,6 +378,8 @@ mod win_impl {
         }
 
         pub fn rescan_bus(&self) -> io::Result<()> {
+            let ev = ScopedEvent::new()?;
+            let mut ov = ev.overlapped(0);
             let mut returned = 0u32;
             let ok = unsafe {
                 DeviceIoControl(
@@ -369,11 +390,20 @@ mod win_impl {
                     core::ptr::null_mut(),
                     0,
                     &mut returned,
-                    core::ptr::null_mut(),
+                    &mut ov,
                 )
             };
             if ok == 0 {
-                return Err(io::Error::last_os_error());
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_IO_PENDING) {
+                    let ok2 =
+                        unsafe { GetOverlappedResult(self.handle, &ov, &mut returned, 1) };
+                    if ok2 == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    return Err(err);
+                }
             }
             Ok(())
         }

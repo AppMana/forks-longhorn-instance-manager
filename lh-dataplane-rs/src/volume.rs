@@ -553,7 +553,10 @@ impl DataPlaneRegistry {
 
         // Spawn 1 kernel wait/dispatcher thread + RING_WORKERS_PER_DISK parallel executors
         {
-            let adapter_cl = Arc::clone(adapter);
+            let adapter_cl = adapter
+                .reopen()
+                .map(Arc::new)
+                .unwrap_or_else(|_| Arc::clone(adapter));
             let stop_cl = Arc::clone(&stop);
             let wake_cl = Arc::clone(&wake_cv);
             let disk_id = resp.disk_id;
@@ -568,7 +571,10 @@ impl DataPlaneRegistry {
         }
 
         for w in 0..RING_WORKERS_PER_DISK {
-            let adapter_cl = Arc::clone(adapter);
+            let adapter_cl = adapter
+                .reopen()
+                .map(Arc::new)
+                .unwrap_or_else(|_| Arc::clone(adapter));
             let backend_cl = Arc::clone(&entry.backend);
             let stop_cl = Arc::clone(&stop);
             let wake_cl = Arc::clone(&wake_cv);

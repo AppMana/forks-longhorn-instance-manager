@@ -453,9 +453,9 @@ pub mod os_win {
         }
     }
 
-    struct ScopedEvent(Handle);
+    pub struct ScopedEvent(pub Handle);
     impl ScopedEvent {
-        fn new() -> io::Result<Self> {
+        pub fn new() -> io::Result<Self> {
             let h = unsafe { CreateEventW(core::ptr::null(), 1, 0, core::ptr::null()) };
             if h == 0 || h == INVALID_HANDLE_VALUE {
                 return Err(io::Error::last_os_error());
@@ -463,7 +463,7 @@ pub mod os_win {
             Ok(Self(h))
         }
 
-        fn overlapped(&self, offset: u64) -> Overlapped {
+        pub fn overlapped(&self, offset: u64) -> Overlapped {
             Overlapped {
                 internal: 0,
                 internal_high: 0,
