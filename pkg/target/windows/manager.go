@@ -289,6 +289,7 @@ func (m *Manager) Deleted(p *process.Process) error {
 	if err := m.driver.DeleteTarget(t.name, false); err != nil {
 		return err
 	}
+	scsi.DelTargetLUNMap(t.name)
 	if m.dataplane != nil && t.volumeName != "" {
 		_ = m.dataplane.unregisterVolume(t.volumeName)
 	}

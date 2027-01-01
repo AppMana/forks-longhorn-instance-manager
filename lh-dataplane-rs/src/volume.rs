@@ -252,6 +252,8 @@ impl DataPlaneRegistry {
                 entry.pending_leases.insert(key, pending);
             }
         }
+        #[cfg(windows)]
+        self.try_reattach_existing_kernel_disk(entry);
         Ok(())
     }
 
@@ -295,7 +297,8 @@ impl DataPlaneRegistry {
         };
 
         let mut vols = self.volumes.lock().unwrap();
-        let entry = VolumeEntry {
+        #[allow(unused_mut)]
+        let mut entry = VolumeEntry {
             volume_name: volume_name.to_string(),
             size_bytes,
             active_engine_addr: "standalone".to_string(),
@@ -304,6 +307,8 @@ impl DataPlaneRegistry {
             backend: Arc::new(RwLock::new(BackendState::LocalStandalone { layer })),
             disk: None,
         };
+        #[cfg(windows)]
+        self.try_reattach_existing_kernel_disk(&mut entry);
         vols.insert(volume_name.to_string(), entry);
         Ok(())
     }
@@ -354,7 +359,7 @@ impl DataPlaneRegistry {
     pub fn unregister_volume(&self, volume_name: &str) -> io::Result<()> {
         let mut vols = self.volumes.lock().unwrap();
         if let Some(mut entry) = vols.remove(volume_name) {
-            let _ = self.revoke_lease_locked(&mut entry, None);
+            let _ = self.revoke_lease_inner(&mut entry, None, false);
             if entry.disk.is_some() {
                 let _ = self.detach_disk_locked(&mut entry);
             }
@@ -480,6 +485,15 @@ impl DataPlaneRegistry {
         entry: &mut VolumeEntry,
         fallback_engine: Option<Arc<DataConnPool>>,
     ) -> io::Result<i64> {
+        self.revoke_lease_inner(entry, fallback_engine, true)
+    }
+
+    fn revoke_lease_inner(
+        &self,
+        entry: &mut VolumeEntry,
+        fallback_engine: Option<Arc<DataConnPool>>,
+        reconnect_engine: bool,
+    ) -> io::Result<i64> {
         #[cfg(windows)]
         let kernel_delta = if let (Some(adapter), Some(disk)) = (&self.adapter, &entry.disk) {
             adapter.unbind_direct(disk.disk_id).unwrap_or(0)
@@ -499,7 +513,10 @@ impl DataPlaneRegistry {
         };
 
         let next_engine = fallback_engine.or_else(|| {
-            if !entry.active_engine_addr.is_empty() && entry.active_engine_addr != "standalone" {
+            if reconnect_engine
+                && !entry.active_engine_addr.is_empty()
+                && entry.active_engine_addr != "standalone"
+            {
                 DataConnPool::connect(&entry.active_engine_addr, ENGINE_CONNS)
                     .ok()
                     .map(Arc::new)
@@ -517,26 +534,17 @@ impl DataPlaneRegistry {
     }
 
     #[cfg(windows)]
-    pub fn attach_disk(&self, volume_name: &str, readonly: bool) -> io::Result<u32> {
-        let adapter = self
-            .adapter
-            .as_ref()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "lhstor.sys not loaded"))?;
-
-        let mut vols = self.volumes.lock().unwrap();
-        let entry = vols.get_mut(volume_name).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("volume {} is not registered", volume_name),
-            )
-        })?;
-
-        if let Some(existing) = &entry.disk {
-            return Ok(existing.disk_number);
-        }
-
-        let (resp, serial) = adapter.create_disk(volume_name, entry.size_bytes, readonly)?;
-        if resp.shared_user_va == 0 || (resp.shared_byte_len as usize) < size_of::<LhStorSharedRegion>() {
+    fn spawn_attached_disk_runtime(
+        &self,
+        adapter: &Arc<LhStorAdapter>,
+        entry: &VolumeEntry,
+        resp: LhStorCreateDiskResp,
+        serial: String,
+        wait_timeout: Duration,
+    ) -> io::Result<AttachedDiskRuntime> {
+        if resp.shared_user_va == 0
+            || (resp.shared_byte_len as usize) < size_of::<LhStorSharedRegion>()
+        {
             let _ = adapter.remove_disk(resp.disk_id, resp.shared_user_va);
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -548,10 +556,8 @@ impl DataPlaneRegistry {
         let wake_cv = Arc::new((Mutex::new(()), Condvar::new()));
         let sq_pop_lock = Arc::new(Mutex::new(()));
         let cq_push_lock = Arc::new(Mutex::new(()));
-
         let mut workers = Vec::with_capacity(RING_WORKERS_PER_DISK + 1);
 
-        // Spawn 1 kernel wait/dispatcher thread + RING_WORKERS_PER_DISK parallel executors
         {
             let adapter_cl = adapter
                 .reopen()
@@ -600,7 +606,6 @@ impl DataPlaneRegistry {
             );
         }
 
-        // Bind Ring-0 direct NVMe fast-path immediately if a DirectLease or LocalStandalone is active!
         let bind_res: io::Result<()> = (|| {
             let shared = unsafe { &*(resp.shared_user_va as usize as *const LhStorSharedRegion) };
             let guard = entry.backend.read().unwrap();
@@ -630,20 +635,24 @@ impl DataPlaneRegistry {
             Ok(())
         })();
         if let Err(e) = bind_res {
-            eprintln!("WARN: direct bind skipped for {}: {}", volume_name, e);
+            eprintln!("WARN: direct bind skipped for {}: {}", entry.volume_name, e);
         }
 
         let disk_number = match adapter.wait_for_disk_number(
             &serial,
             resp.target_id,
             resp.lun_id,
-            Duration::from_secs(15),
+            wait_timeout,
         ) {
             Ok(num) => num,
             Err(e) => {
                 stop.store(true, Ordering::Release);
                 wake_cv.1.notify_all();
-                let _ = adapter.remove_disk(resp.disk_id, resp.shared_user_va);
+                unsafe {
+                    crate::win32::os_win::UnmapViewOfFile(
+                        resp.shared_user_va as usize as *const core::ffi::c_void,
+                    );
+                }
                 for h in workers {
                     let _ = h.join();
                 }
@@ -651,7 +660,7 @@ impl DataPlaneRegistry {
             }
         };
 
-        entry.disk = Some(AttachedDiskRuntime {
+        Ok(AttachedDiskRuntime {
             disk_id: resp.disk_id,
             disk_number,
             target_id: resp.target_id,
@@ -661,7 +670,109 @@ impl DataPlaneRegistry {
             stop,
             wake_cv,
             workers,
-        });
+        })
+    }
+
+    #[cfg(windows)]
+    fn try_reattach_existing_kernel_disk(&self, entry: &mut VolumeEntry) {
+        if entry.disk.is_some() || entry.size_bytes == 0 {
+            return;
+        }
+        let Some(adapter) = &self.adapter else {
+            return;
+        };
+        match adapter.try_reattach_disk(&entry.volume_name, entry.size_bytes) {
+            Ok(Some((resp, serial))) => {
+                match self.spawn_attached_disk_runtime(
+                    adapter,
+                    entry,
+                    resp,
+                    serial,
+                    Duration::from_secs(5),
+                ) {
+                    Ok(rt) => {
+                        eprintln!(
+                            "lh-dataplane-rs: reattached existing kernel disk PhysicalDrive{} (disk_id={}) for volume {}",
+                            rt.disk_number, rt.disk_id, entry.volume_name
+                        );
+                        entry.disk = Some(rt);
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "WARN: reattach kernel disk runtime for {} failed: {}",
+                            entry.volume_name, e
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!(
+                    "WARN: probe existing kernel disk for {} failed: {}",
+                    entry.volume_name, e
+                );
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn simulate_abrupt_daemon_drop_for_test(&self, volume_name: &str) -> io::Result<()> {
+        let mut vols = self.volumes.lock().unwrap();
+        let Some(entry) = vols.get_mut(volume_name) else {
+            return Ok(());
+        };
+        if let Some(disk) = entry.disk.take() {
+            disk.stop.store(true, Ordering::Release);
+            disk.wake_cv.1.notify_all();
+            for h in disk.workers {
+                let _ = h.join();
+            }
+            if disk.shared_va != 0 {
+                unsafe {
+                    crate::win32::os_win::UnmapViewOfFile(
+                        disk.shared_va as usize as *const core::ffi::c_void,
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub fn attach_disk(&self, volume_name: &str, readonly: bool) -> io::Result<u32> {
+        let adapter = self
+            .adapter
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "lhstor.sys not loaded"))?;
+
+        let mut vols = self.volumes.lock().unwrap();
+        let entry = vols.get_mut(volume_name).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("volume {} is not registered", volume_name),
+            )
+        })?;
+
+        if let Some(existing) = &entry.disk {
+            return Ok(existing.disk_number);
+        }
+
+        let (resp, serial) = adapter.create_disk(volume_name, entry.size_bytes, readonly)?;
+        let rt = match self.spawn_attached_disk_runtime(
+            adapter,
+            entry,
+            resp,
+            serial,
+            Duration::from_secs(15),
+        ) {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = adapter.remove_disk(resp.disk_id, 0);
+                return Err(e);
+            }
+        };
+        let disk_number = rt.disk_number;
+        entry.disk = Some(rt);
         Ok(disk_number)
     }
 

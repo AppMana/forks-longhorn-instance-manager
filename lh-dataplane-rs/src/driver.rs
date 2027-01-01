@@ -187,6 +187,42 @@ mod win_impl {
             &self.device_path
         }
 
+        fn overlapped_ioctl(
+            &self,
+            code: u32,
+            in_ptr: *const c_void,
+            in_len: u32,
+            out_ptr: *mut c_void,
+            out_len: u32,
+        ) -> io::Result<u32> {
+            let ev = ScopedEvent::new()?;
+            let mut ov = ev.overlapped(0);
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    code,
+                    in_ptr,
+                    in_len,
+                    out_ptr,
+                    out_len,
+                    &mut returned,
+                    &mut ov,
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(ERROR_IO_PENDING) {
+                    if unsafe { GetOverlappedResult(self.handle, &ov, &mut returned, 1) } == 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+            Ok(returned)
+        }
+
         fn service_ioctl<Req, Resp>(&self, req: &Req) -> io::Result<Resp>
         where
             Req: Copy,
@@ -201,33 +237,13 @@ mod win_impl {
                     size_of::<Req>(),
                 );
             }
-            let ev = ScopedEvent::new()?;
-            let mut ov = ev.overlapped(0);
-            let mut returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.handle,
-                    IOCTL_MINIPORT_PROCESS_SERVICE_IRP,
-                    buf.as_ptr().cast(),
-                    size_of::<Req>() as u32,
-                    buf.as_mut_ptr().cast(),
-                    size_of::<Resp>() as u32,
-                    &mut returned,
-                    &mut ov,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(ERROR_IO_PENDING) {
-                    let ok2 =
-                        unsafe { GetOverlappedResult(self.handle, &ov, &mut returned, 1) };
-                    if ok2 == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                } else {
-                    return Err(err);
-                }
-            }
+            let _ = self.overlapped_ioctl(
+                IOCTL_MINIPORT_PROCESS_SERVICE_IRP,
+                buf.as_ptr().cast(),
+                size_of::<Req>() as u32,
+                buf.as_mut_ptr().cast(),
+                size_of::<Resp>() as u32,
+            )?;
             let mut resp = Resp::default();
             if size_of::<Resp>() > 0 {
                 unsafe {
@@ -249,11 +265,12 @@ mod win_impl {
             self.service_ioctl(&req)
         }
 
-        pub fn create_disk(
+        fn create_or_reattach_disk(
             &self,
             volume_name: &str,
             size_bytes: u64,
-            readonly: bool,
+            flags: u32,
+            rescan: bool,
         ) -> io::Result<(LhStorCreateDiskResp, String)> {
             let (serial, naa_id) = derive_disk_identity(volume_name);
             let mut req = LhStorCreateDiskReq {
@@ -264,14 +281,7 @@ mod win_impl {
                 disk_size_bytes: size_bytes,
                 logical_block_size: 512,
                 physical_block_size: 4096,
-                flags: LHSTOR_DISK_FLAG_FLUSH
-                    | LHSTOR_DISK_FLAG_FUA
-                    | LHSTOR_DISK_FLAG_UNMAP
-                    | if readonly {
-                        LHSTOR_DISK_FLAG_READONLY
-                    } else {
-                        0
-                    },
+                flags,
                 owner_pid: unsafe { GetCurrentProcessId() },
                 volume_name: [0u8; 128],
                 serial_number: [0u8; 64],
@@ -285,8 +295,54 @@ mod win_impl {
             req.serial_number[..slen].copy_from_slice(&sbytes[..slen]);
 
             let resp: LhStorCreateDiskResp = self.service_ioctl(&req)?;
-            let _ = self.rescan_bus();
+            if rescan {
+                let _ = self.rescan_bus();
+            }
             Ok((resp, serial))
+        }
+
+        pub fn create_disk(
+            &self,
+            volume_name: &str,
+            size_bytes: u64,
+            readonly: bool,
+        ) -> io::Result<(LhStorCreateDiskResp, String)> {
+            let flags = LHSTOR_DISK_FLAG_FLUSH
+                | LHSTOR_DISK_FLAG_FUA
+                | LHSTOR_DISK_FLAG_UNMAP
+                | if readonly {
+                    LHSTOR_DISK_FLAG_READONLY
+                } else {
+                    0
+                };
+            self.create_or_reattach_disk(volume_name, size_bytes, flags, true)
+        }
+
+        /// Reattaches to an already-created kernel `lhstor.sys` virtual disk after a
+        /// daemon or instance-manager restart without creating a new disk if absent.
+        pub fn try_reattach_disk(
+            &self,
+            volume_name: &str,
+            size_bytes: u64,
+        ) -> io::Result<Option<(LhStorCreateDiskResp, String)>> {
+            if size_bytes == 0 || volume_name.is_empty() {
+                return Ok(None);
+            }
+            match self.create_or_reattach_disk(
+                volume_name,
+                size_bytes,
+                LHSTOR_DISK_FLAG_REATTACH_ONLY,
+                false,
+            ) {
+                Ok(pair) => Ok(Some(pair)),
+                Err(e)
+                    if e.kind() == io::ErrorKind::NotFound
+                        || matches!(e.raw_os_error(), Some(2) | Some(1168)) =>
+                {
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            }
         }
 
         pub fn remove_disk(&self, disk_id: u64, shared_user_va: u64) -> io::Result<i64> {
@@ -397,33 +453,13 @@ mod win_impl {
         }
 
         pub fn rescan_bus(&self) -> io::Result<()> {
-            let ev = ScopedEvent::new()?;
-            let mut ov = ev.overlapped(0);
-            let mut returned = 0u32;
-            let ok = unsafe {
-                DeviceIoControl(
-                    self.handle,
-                    IOCTL_SCSI_RESCAN_BUS,
-                    core::ptr::null(),
-                    0,
-                    core::ptr::null_mut(),
-                    0,
-                    &mut returned,
-                    &mut ov,
-                )
-            };
-            if ok == 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(ERROR_IO_PENDING) {
-                    let ok2 =
-                        unsafe { GetOverlappedResult(self.handle, &ov, &mut returned, 1) };
-                    if ok2 == 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                } else {
-                    return Err(err);
-                }
-            }
+            let _ = self.overlapped_ioctl(
+                IOCTL_SCSI_RESCAN_BUS,
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+                0,
+            )?;
             Ok(())
         }
 

@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU8};
 pub const LHSTOR_HARDWARE_ID: &str = "root\\lhstor";
 pub const LHSTOR_MAGIC: u32 = 0x5254_5348; // 'HSTR'
 pub const LHSTOR_ABI_VERSION: u32 = 1;
-pub const LHSTOR_DRIVER_REVISION: u32 = 2;
+pub const LHSTOR_DRIVER_REVISION: u32 = 3;
 
 pub const LHSTOR_MAX_TARGETS: usize = 8;
 pub const LHSTOR_MAX_LUNS_PER_TARGET: usize = 8;
@@ -26,6 +26,7 @@ pub const LHSTOR_DISK_FLAG_READONLY: u32 = 1 << 0;
 pub const LHSTOR_DISK_FLAG_FLUSH: u32 = 1 << 1;
 pub const LHSTOR_DISK_FLAG_FUA: u32 = 1 << 2;
 pub const LHSTOR_DISK_FLAG_UNMAP: u32 = 1 << 3;
+pub const LHSTOR_DISK_FLAG_REATTACH_ONLY: u32 = 1 << 4;
 
 pub const LHSTOR_OP_PING: u32 = 1;
 pub const LHSTOR_OP_CREATE_DISK: u32 = 2;

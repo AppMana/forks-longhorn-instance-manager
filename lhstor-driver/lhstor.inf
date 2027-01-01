@@ -4,7 +4,7 @@ Class=SCSIAdapter
 ClassGUID={4D36E97B-E325-11CE-BFC1-08002BE10318}
 Provider=%AppMana%
 CatalogFile=lhstor.cat
-DriverVer=01/01/2027,1.0.2.0
+DriverVer=01/01/2027,1.0.3.0
 PnpLockdown=1
 
 [DestinationDirs]

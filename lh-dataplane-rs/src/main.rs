@@ -339,7 +339,43 @@ fn run_selftest(driver_dir: &Path, work_dir: &Path) -> Result<(), String> {
         final_stats[0].kernel_revision_delta
     );
 
-    println!("[6/7] Detaching PhysicalDrive{} cleanly...", disk_num);
+    println!("[6/8] Testing seamless daemon-restart reattach on live mounted PhysicalDrive{}...", disk_num);
+    reg.simulate_abrupt_daemon_drop_for_test(vol_name)
+        .map_err(|e| format!("simulate_abrupt_daemon_drop_for_test failed: {}", e))?;
+    let reg_restarted = Arc::new(DataPlaneRegistry::new(Some(Arc::clone(&adapter))));
+    reg_restarted
+        .register_standalone_file(vol_name, new_size, &head_file)
+        .map_err(|e| format!("restarted register_standalone_file failed: {}", e))?;
+    let reattached_stats = reg_restarted.query_stats(Some(vol_name));
+    if !reattached_stats[0].attached || reattached_stats[0].disk_number != Some(disk_num) {
+        return Err(format!(
+            "expected automatic kernel disk reattach on PhysicalDrive{}, got {:?}",
+            disk_num, reattached_stats[0]
+        ));
+    }
+    let ps_post_restart = format!(
+        "$ErrorActionPreference='Stop'; \
+         $dl = (Get-Partition -DiskNumber {disk_num} | Where-Object {{ $_.DriveLetter }} | Select-Object -First 1).DriveLetter; \
+         [System.IO.File]::WriteAllText(\"${{dl}}:\\reattach.txt\", 'DAEMON_REATTACH_OK'); \
+         $v = [System.IO.File]::ReadAllText(\"${{dl}}:\\reattach.txt\"); \
+         if ($v -ne 'DAEMON_REATTACH_OK') {{ throw \"unexpected post-reattach readback: $v\" }}; \
+         Write-Output \"REATTACH_OK:${{dl}}:${{v}}\""
+    );
+    let out_reattach = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_post_restart])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out_reattach.status.success() {
+        return Err(format!(
+            "Post-reattach NTFS I/O failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out_reattach.stdout),
+            String::from_utf8_lossy(&out_reattach.stderr)
+        ));
+    }
+    println!("      {}", String::from_utf8_lossy(&out_reattach.stdout).trim());
+    let reg = reg_restarted;
+
+    println!("[7/8] Detaching PhysicalDrive{} cleanly...", disk_num);
     let ps_off = format!("Set-Disk -Number {disk_num} -IsOffline $true -ErrorAction SilentlyContinue");
     let _ = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_off])
@@ -349,7 +385,7 @@ fn run_selftest(driver_dir: &Path, work_dir: &Path) -> Result<(), String> {
     reg.unregister_volume(vol_name)
         .map_err(|e| format!("unregister_volume failed: {}", e))?;
 
-    println!("[7/7] Stress-testing 16 rapid CREATE_DISK + concurrent RING_ENTER + REMOVE_DISK cycles...");
+    println!("[8/8] Stress-testing 16 rapid CREATE_DISK + concurrent RING_ENTER + REMOVE_DISK cycles...");
     for iter in 0..16u32 {
         let race_vol = format!("selftest-race-{}", iter);
         let race_file = work_dir.join(format!("race-{}.img", iter));

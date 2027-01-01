@@ -367,20 +367,21 @@ mod tests {
         port
     }
 
-    #[test]
-    fn test_ipc_lifecycle_and_lease_revocation() {
-        let engine_addr = format!("127.0.0.1:{}", spawn_mock_dataconn_server());
-
-        let dir = std::env::temp_dir().join(format!("lhstor-ipc-test-{}", std::process::id()));
+    fn prepare_test_replica_dir(tag: &str) -> (std::path::PathBuf, Arc<DataPlaneRegistry>) {
+        let dir = std::env::temp_dir().join(format!("{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let head = dir.join("volume-head-000.img");
-        std::fs::File::create(&head)
+        std::fs::File::create(dir.join("volume-head-000.img"))
             .unwrap()
             .set_len(16 * 1024 * 1024)
             .unwrap();
+        (dir, Arc::new(DataPlaneRegistry::new(None)))
+    }
 
-        let reg = Arc::new(DataPlaneRegistry::new(None));
+    #[test]
+    fn test_ipc_lifecycle_and_lease_revocation() {
+        let engine_addr = format!("127.0.0.1:{}", spawn_mock_dataconn_server());
+        let (dir, reg) = prepare_test_replica_dir("lhstor-ipc-test");
         let r1 = dispatch_request(
             &reg,
             ControlRequest::RegisterVolume {
@@ -443,17 +444,7 @@ mod tests {
         let port = spawn_mock_dataconn_server();
         let loopback_addr = format!("127.0.0.1:{}", port);
         let node_ip_addr = format!("10.2.0.3:{}", port);
-
-        let dir = std::env::temp_dir().join(format!("lhstor-ooo-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let head = dir.join("volume-head-000.img");
-        std::fs::File::create(&head)
-            .unwrap()
-            .set_len(16 * 1024 * 1024)
-            .unwrap();
-
-        let reg = Arc::new(DataPlaneRegistry::new(None));
+        let (dir, reg) = prepare_test_replica_dir("lhstor-ooo-test");
 
         // 1. GrantLease arrives FIRST from longhorn-engine using node IP (10.2.0.3:<port>)
         // BEFORE RegisterReplica or RegisterVolume!

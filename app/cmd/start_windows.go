@@ -6,9 +6,11 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 
 	"github.com/sirupsen/logrus"
 	"github.com/urfave/cli/v3"
@@ -52,6 +54,13 @@ func startWindows(c *cli.Command) error {
 	logsDir := c.String("logs-dir")
 	if err := util.SetUpLogger(logsDir); err != nil {
 		return err
+	}
+	hostLogDir := `C:\var\lib\longhorn\logs`
+	if err := os.MkdirAll(hostLogDir, 0755); err == nil {
+		if f, err := os.OpenFile(filepath.Join(hostLogDir, "instance-manager.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
+			defer func() { _ = f.Close() }()
+			logrus.SetOutput(io.MultiWriter(os.Stderr, f))
+		}
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())

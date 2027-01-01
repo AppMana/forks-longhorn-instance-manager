@@ -27,7 +27,7 @@ static const GUID LHSTOR_ADAPTER_GUID = {
 #define LHSTOR_HARDWARE_ID            "root\\lhstor"
 #define LHSTOR_MAGIC                  0x52545348U /* 'HSTR' */
 #define LHSTOR_ABI_VERSION            1U
-#define LHSTOR_DRIVER_REVISION        2U
+#define LHSTOR_DRIVER_REVISION        3U
 
 #define LHSTOR_MAX_TARGETS            8U
 #define LHSTOR_MAX_LUNS_PER_TARGET    8U
@@ -45,10 +45,11 @@ static const GUID LHSTOR_ADAPTER_GUID = {
 #define LHSTOR_BITMAP_MAX_BYTES       (1024U * 1024U)
 #define LHSTOR_BLOCK_BYTES            4096ULL
 
-#define LHSTOR_DISK_FLAG_READONLY     (1U << 0)
-#define LHSTOR_DISK_FLAG_FLUSH        (1U << 1)
-#define LHSTOR_DISK_FLAG_FUA          (1U << 2)
-#define LHSTOR_DISK_FLAG_UNMAP        (1U << 3)
+#define LHSTOR_DISK_FLAG_READONLY      (1U << 0)
+#define LHSTOR_DISK_FLAG_FLUSH         (1U << 1)
+#define LHSTOR_DISK_FLAG_FUA           (1U << 2)
+#define LHSTOR_DISK_FLAG_UNMAP         (1U << 3)
+#define LHSTOR_DISK_FLAG_REATTACH_ONLY (1U << 4)
 
 /* Service IRP opcodes (sent via IOCTL_MINIPORT_PROCESS_SERVICE_IRP) */
 #define LHSTOR_OP_PING                1U

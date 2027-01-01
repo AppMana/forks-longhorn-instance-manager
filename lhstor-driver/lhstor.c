@@ -891,6 +891,16 @@ static VOID LhStorDrainPendingRingSrbs(PLHSTOR_ADAPTER_EXT Ext, PLHSTOR_DISK Dis
     }
 }
 
+static VOID LhStorDrainBusRingSrbs(PLHSTOR_ADAPTER_EXT Ext, UCHAR PathId, UCHAR SrbStatus) {
+    ULONG i;
+    for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
+        PLHSTOR_DISK disk = &Ext->Disks[i];
+        if (InterlockedCompareExchange(&disk->InUse, 0, 0) != 0 && disk->PathId == PathId) {
+            LhStorDrainPendingRingSrbs(Ext, disk, SrbStatus);
+        }
+    }
+}
+
 static ULONG LhStorCompleteReadyCq(PLHSTOR_ADAPTER_EXT Ext, PLHSTOR_DISK Disk) {
     KIRQL               irql;
     LhStorSharedRegion* shared = Disk->Shared;
@@ -1321,6 +1331,7 @@ static BOOLEAN LhStorHwStartIo(PVOID DeviceExtension, PSCSI_REQUEST_BLOCK Legacy
         return TRUE;
 
     case SRB_FUNCTION_RESET_BUS:
+        LhStorDrainBusRingSrbs(Ext, pathId, SRB_STATUS_BUS_RESET);
         StorPortCompleteRequest(Ext, pathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
         SrbSetSrbStatus(Srb, SRB_STATUS_SUCCESS);
         StorPortNotification(RequestComplete, Ext, Srb);
@@ -1503,7 +1514,31 @@ static NTSTATUS LhStorHandleIoctl(
                 req.volume_name[0] != '\0' &&
                 RtlCompareMemory(Ext->Disks[i].VolumeName, req.volume_name, 128) == 128) {
                 disk = &Ext->Disks[i];
+                if (!ExAcquireRundownProtection(&disk->DiskRundown)) {
+                    KeReleaseSpinLock(&Ext->AdapterLock, irql);
+                    KeReleaseMutex(&Ext->ControlMutex, FALSE);
+                    return STATUS_DEVICE_NOT_READY;
+                }
                 KeReleaseSpinLock(&Ext->AdapterLock, irql);
+
+                /*
+                 * Daemon restart reattach: complete any orphaned ring SRBs from
+                 * the previous daemon with SRB_STATUS_BUS_RESET (retried
+                 * transparently by disk.sys) and reset ring/arena indices cleanly.
+                 */
+                LhStorDrainPendingRingSrbs(Ext, disk, SRB_STATUS_BUS_RESET);
+                KeAcquireSpinLock(&disk->RingLock, &irql);
+                if (disk->Shared != NULL) {
+                    disk->Shared->sq_head  = 0;
+                    disk->Shared->sq_tail  = 0;
+                    disk->Shared->cq_head  = 0;
+                    disk->Shared->cq_tail  = 0;
+                    disk->Shared->stopping = 0;
+                }
+                RtlZeroMemory(disk->ArenaBitmap, sizeof(disk->ArenaBitmap));
+                KeClearEvent(&disk->StopEvent);
+                KeReleaseSpinLock(&disk->RingLock, irql);
+
                 status = ObOpenObjectByPointer(
                     disk->SectionObject,
                     OBJ_KERNEL_HANDLE,
@@ -1513,6 +1548,7 @@ static NTSTATUS LhStorHandleIoctl(
                     KernelMode,
                     &secHandle);
                 if (!NT_SUCCESS(status)) {
+                    ExReleaseRundownProtection(&disk->DiskRundown);
                     KeReleaseMutex(&Ext->ControlMutex, FALSE);
                     return status;
                 }
@@ -1530,11 +1566,14 @@ static NTSTATUS LhStorHandleIoctl(
                     PAGE_READWRITE);
                 ZwClose(secHandle);
                 if (!NT_SUCCESS(status)) {
+                    ExReleaseRundownProtection(&disk->DiskRundown);
                     KeReleaseMutex(&Ext->ControlMutex, FALSE);
                     return status;
                 }
                 disk->OwnerPid = req.owner_pid;
-                disk->Flags    = req.flags;
+                if (!(req.flags & LHSTOR_DISK_FLAG_REATTACH_ONLY)) {
+                    disk->Flags = req.flags;
+                }
                 RtlZeroMemory(resp, sizeof(*resp));
                 resp->disk_id         = disk->DiskId;
                 resp->shared_user_va  = (UINT64)(ULONG_PTR)userVa;
@@ -1543,9 +1582,15 @@ static NTSTATUS LhStorHandleIoctl(
                 resp->target_id       = disk->TargetId;
                 resp->lun_id          = disk->LunId;
                 *OutBytes = sizeof(*resp);
+                ExReleaseRundownProtection(&disk->DiskRundown);
                 KeReleaseMutex(&Ext->ControlMutex, FALSE);
                 return STATUS_SUCCESS;
             }
+        }
+        if (req.flags & LHSTOR_DISK_FLAG_REATTACH_ONLY) {
+            KeReleaseSpinLock(&Ext->AdapterLock, irql);
+            KeReleaseMutex(&Ext->ControlMutex, FALSE);
+            return STATUS_NOT_FOUND;
         }
         for (i = 0; i < LHSTOR_MAX_DISKS; i++) {
             if (Ext->Disks[i].InUse == 0) {
@@ -2102,6 +2147,7 @@ static VOID LhStorHwFreeAdapterResources(PVOID DeviceExtension) {
 }
 
 static BOOLEAN LhStorHwResetBus(PVOID DeviceExtension, ULONG PathId) {
+    LhStorDrainBusRingSrbs((PLHSTOR_ADAPTER_EXT)DeviceExtension, (UCHAR)PathId, SRB_STATUS_BUS_RESET);
     StorPortCompleteRequest(DeviceExtension, (UCHAR)PathId, SP_UNTAGGED, SP_UNTAGGED, SRB_STATUS_BUS_RESET);
     return TRUE;
 }
