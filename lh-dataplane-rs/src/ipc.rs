@@ -513,4 +513,16 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn test_ipc_grant_lease_accepts_go_nil_remote_write_addrs() {
+        let reg = DataPlaneRegistry::new(None);
+        let input = br#"{"op":"grant_lease","volume_name":"pvc-1rep-nil","lease":{"engine_addr":"127.0.0.1:10070","local_replica_port":10049,"head_name":"volume-head-000.img","has_parent_or_backing":false,"remote_write_addrs":null}}
+"#;
+        let mut output = Vec::new();
+        handle_stream_lines(&reg, &input[..], &mut output).unwrap();
+        let resp: ControlResponse =
+            serde_json::from_slice(output.trim_ascii_end()).expect("valid JSON response");
+        assert!(resp.ok, "grant_lease with null remote_write_addrs failed: {:?}", resp.error);
+    }
 }

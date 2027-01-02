@@ -18,6 +18,14 @@ const RING_WORKERS_PER_DISK: usize = 8;
 const ENGINE_CONNS: usize = 4;
 const PEER_CONNS: usize = 4;
 
+fn deserialize_null_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LeaseSpec {
     pub engine_addr: String,
@@ -27,6 +35,7 @@ pub struct LeaseSpec {
     pub local_replica_port: Option<u16>,
     pub head_name: String,
     pub has_parent_or_backing: bool,
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub remote_write_addrs: Vec<String>,
 }
 
